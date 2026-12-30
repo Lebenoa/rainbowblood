@@ -1,0 +1,180 @@
+namespace cli
+
+pub fn bench_sse_parser(mut b: std.perf.Bencher) -> u64 {
+    let input = r#"data: {"choices":[{"delta":{"content":"hello"}}]}
+
+data: {"choices":[{"delta":{"content":"world"}}]}
+
+data: [DONE]
+
+"#
+    let bytes = std.bytes.of_str(input)
+    let acc = 0u64
+    while b.step() {
+        let iteration_acc = 0u64
+        let parser = rainbowblood.SseParser.new(4096)
+        let i = 0u64
+        while i < input.len() {
+            let end = if i + 7u64 < input.len() { i + 7u64 } else { input.len() }
+            let decoded: Vec<rainbowblood.StreamEvent> = parser.feed(bytes[i..end]) ?? []
+            iteration_acc = iteration_acc.wrapping_add(decoded.len())
+            i = end
+        }
+        let final_events: Vec<rainbowblood.StreamEvent> = parser.finish() ?? []
+        acc = iteration_acc.wrapping_add(final_events.len())
+    }
+    acc
+}
+
+pub fn bench_transcript_window(mut b: std.perf.Bencher) -> u64 {
+    let window = rainbowblood.transcript_window_new(4000u64, 80u64)
+    let acc = 0u64
+    let counter = 0u64
+    while b.step() {
+        let i = 0u64
+        while i < 16u64 {
+            counter = counter + 1u64
+            let _ = rainbowblood.transcript_append(mut window, "row-${counter} ${counter}")
+            i = i + 1u64
+        }
+        acc = 16u64
+    }
+    let snap = rainbowblood.transcript_snapshot(window, 24u64, 4u64, .None, true)
+    acc.wrapping_add(snap.rows.len())
+}
+
+pub fn bench_prefix_guard(mut b: std.perf.Bencher) -> u64 {
+    let body1 = r#"{"model":"m","system":"s","tools":[{"name":"read"}],"messages":[{"role":"user","content":"hello"}]}"#
+    let body2 = r#"{"model":"m","system":"s","tools":[{"name":"read"}],"messages":[{"role":"user","content":"hello"},{"role":"assistant","content":"world"}]}"#
+    let acc = 0u64
+    while b.step() {
+        let guard = PrefixGuard.new()
+        let _ = guard.observe(body1.clone(), false)
+        let _ = guard.observe(body2.clone(), false)
+        let _ = prefix_view(body2.clone())
+        acc = guard.epoch
+    }
+    acc
+}
+
+/// Format one plain-text CLI bench row: workload name, median ns/op, total
+/// iterations, total elapsed milliseconds, and the workload's deterministic
+/// checksum from its final timed iteration (timings and iteration counts vary,
+/// the final-iteration checksum does not).
+priv fn format_bench_row(name: str, report: std.perf.BenchReport, checksum: u64) -> str {
+    let stats = report.stats
+    let total_ms = std.u64.to_f64(stats.total_ns) / 1_000_000.0
+    "${name}: ${std.text.fmt_f64_fixed(stats.median_ns_per_iter, 1u64)} ns/op · ${stats.total_iters} iters · total ${std.text.fmt_f64_fixed(total_ms, 1u64)} ms · checksum ${checksum}"
+}
+
+/// Run every built-in workload with `samples` timed batches and return one
+/// plain-text row per workload (see `format_bench_row`). `samples` is clamped
+/// to 1..=BENCH_MAX_SAMPLES.
+///
+/// Intentional deviation from OMP's `bench` command, which measures a live
+/// provider's chat/prefill/generation throughput: this is a local microbench
+/// of the harness's own pure hot paths — no model, no network, and no invented
+/// model-throughput numbers.
+pub fn bench_cli_run(samples: u64) -> Vec<str> {
+    let bounded = std.num.clamp<u64>(samples, 1u64, std.perf.BENCH_MAX_SAMPLES)
+    let cfg = std.perf.BenchConfig { samples: bounded, ..std.perf.BenchConfig.default() }
+    let out: Vec<str> = []
+    let sse = std.perf.Bencher.with_config("sse-parser", cfg)
+    let sse_checksum = bench_sse_parser(mut sse)
+    out.push(format_bench_row("sse-parser", sse.finish(), sse_checksum))
+    let window = std.perf.Bencher.with_config("transcript-window", cfg)
+    let window_checksum = bench_transcript_window(mut window)
+    out.push(format_bench_row("transcript-window", window.finish(), window_checksum))
+    let guard = std.perf.Bencher.with_config("prefix-guard", cfg)
+    let guard_checksum = bench_prefix_guard(mut guard)
+    out.push(format_bench_row("prefix-guard", guard.finish(), guard_checksum))
+    out
+}
+
+// Opt-in `bench --journal`: uses a fresh temp directory, never a session path.
+priv fn bench_journal_appends(dir: str, initial_messages: u64) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { rainbowblood.JournalWireError, std.sys.IoError } {
+    let slow = std.path.join(dir, "oracle-${initial_messages}.jsonl")
+    let fast = std.path.join(dir, "cached-${initial_messages}.jsonl")
+    let initial = rainbowblood.Conversation.new("synthetic system prompt", 0u64)
+    let text = std.text.repeat("synthetic tool output · ", 40u64)
+    for i in 0u64..initial_messages { initial.append_user("${i}: ${text}") }
+    rainbowblood.save_conversation_journal(slow, initial, "bench", "t0", dir)?
+    rainbowblood.save_conversation_journal(fast, initial, "bench", "t0", dir)?
+    let bytes = std.sys.Fs.stat(slow)?.len
+    let cursor = rainbowblood.JournalCursor.new()
+    let cold_start = std.sys.Clock.now()
+    let _ = rainbowblood.append_conversation_journal_cached(mut cursor, fast, initial, "bench", "t1", dir)?
+    let cold = std.sys.Clock.now() - cold_start
+    let c = initial.clone()
+    let rounds = 64u64
+    let old_ns = 0u64
+    let new_ns = 0u64
+    for _ in 0u64..rounds {
+        c.append_user("next user prompt")
+        c.append_assistant(rainbowblood.Message { role: "assistant", content: "synthetic reply", tool_calls: [], tool_call_id: .None })
+        c.turns += 1u64
+        let before = std.sys.Clock.now()
+        let a = rainbowblood.append_conversation_journal_auto(slow, c, "bench", "t2", dir)?
+        let middle = std.sys.Clock.now()
+        let b = rainbowblood.append_conversation_journal_cached(mut cursor, fast, c, "bench", "t2", dir)?
+        let end = std.sys.Clock.now()
+        old_ns += middle - before
+        new_ns += end - middle
+        assert a == b
+    }
+    assert std.sys.Fs.read_regular_bounded(slow, rainbowblood.SESSION_STORE_JOURNAL_MAX_BYTES)?.view_of() == std.sys.Fs.read_regular_bounded(fast, rainbowblood.SESSION_STORE_JOURNAL_MAX_BYTES)?.view_of()
+    std.sys.Stdio.write_out("${initial_messages} initial messages (${bytes} bytes), ${rounds} appends: full ${old_ns / rounds} ns/op; cached ${new_ns / rounds} ns/op; cold seed ${cold} ns\n")?
+}
+
+pub fn journal_bench() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError } {
+    try {
+        std.test.with_temp_dir("rainbowblood-journal-bench", { (dir: str) -> () =>
+            bench_journal_appends(dir, 20u64)?
+            bench_journal_appends(dir, 12_000u64)?
+        })?
+        0u8
+    } catch {
+        rainbowblood.JournalWireError.PayloadNotObject => 1u8,
+        _ => ?,
+    }
+}
+
+test "bench cli rows render one row per workload" {
+    let rows = bench_cli_run(1u64)
+    assert rows.len() == 3u64
+    assert rows[0].starts_with("sse-parser:")
+    assert rows[1].starts_with("transcript-window:")
+    assert rows[2].starts_with("prefix-guard:")
+    let i = 0u64
+    while i < rows.len() {
+        assert rows[i].contains("ns/op")
+        assert rows[i].contains("iters")
+        assert rows[i].contains("total ")
+        assert rows[i].contains("checksum ")
+        i = i + 1u64
+    }
+}
+
+test "bench cli checksums are deterministic across runs" {
+    let first = bench_cli_run(1u64)
+    let second = bench_cli_run(1u64)
+    let i = 0u64
+    while i < first.len() {
+        let first_parts = std.text.split(first[i].clone(), "checksum ")
+        let second_parts = std.text.split(second[i].clone(), "checksum ")
+        assert first_parts.len() == 2u64
+        assert first_parts[1] == second_parts[1]
+        i = i + 1u64
+    }
+}
+
+test "bench cli samples clamp into the bounded range" {
+    // A zero sample count clamps to 1 instead of failing or allocating bogus
+    // vectors; the rows stay well-formed. (The upper bound is enforced twice:
+    // the CLI parser rejects >BENCH_MAX_SAMPLES with a usage error, and
+    // std.perf sanitizes the config.)
+    let zero = bench_cli_run(0u64)
+    assert zero.len() == 3u64
+    assert zero[0].contains("ns/op")
+    assert zero[0].contains("checksum ")
+}

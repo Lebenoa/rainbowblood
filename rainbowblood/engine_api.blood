@@ -1,0 +1,1058 @@
+namespace rainbowblood
+
+/// Launch-only overrides carried into a headless or TUI run without writing
+/// them back to any config layer.
+pub struct LaunchOverrides {
+    pub max_turns: Option<u64>,
+    pub system_prompt: Option<str>,
+    pub append_system_prompt: Option<str>,
+    pub profile: Option<str>,
+    pub yolo: bool,
+}
+
+pub fn LaunchOverrides.empty() -> LaunchOverrides {
+    LaunchOverrides {
+        max_turns: .None,
+        system_prompt: .None,
+        append_system_prompt: .None,
+        profile: .None,
+        yolo: false,
+    }
+}
+
+
+/// Frontend-neutral engine driver (engine/frontend split, m01876).
+///
+/// The agent loop, session bootstrap, hooks, goal, compaction, advisor,
+/// usage accounting and the in-process subagent supervisor live here; a
+/// frontend (headless CLI today, TUI, native or web later) talks to the
+/// engine only through a command channel (EngineCommand) and an event
+/// channel (Event). The engine runs its supervisor loop inside a fork the
+/// frontend owns; the fork captures only the two shareable channels.
+/// Cancel-flag states for one engine turn (mirrors the TUI producer):
+/// IDLE between turns, ACTIVE while a turn runs, CANCELLED when the
+/// frontend asked to stop the running turn.
+pub const ENGINE_TURN_IDLE: u64 = 0u64
+pub const ENGINE_TURN_CANCELLED: u64 = 1u64
+pub const ENGINE_TURN_ACTIVE: u64 = 2u64
+
+/// How often the per-turn watchdog polls the cancel flag and cancels the
+/// turn scope when it flips (same cadence as the TUI producer watchdog).
+const ENGINE_CANCEL_WATCHDOG_MS: i64 = 10
+
+/// Commands a frontend sends into the engine. SessionStart must arrive
+/// first; commands sent before it are ignored.
+pub enum EngineCommand {
+    SessionStart {
+        config_path: str
+        prompt: str
+        model_override: Option<str>
+        provider_override: Option<str>
+        overrides: LaunchOverrides
+    }
+    Prompt { text: str }
+    GoalContinuation { text: str }
+    ReloadConfig
+    PlanMode { enabled: bool }
+    GoalMode { goal: Option<Goal> }
+   Compact
+   ClearContext
+    NewSession { path: str, title: str }
+    ResumeSession { path: str }
+    CancelTask { id: str }
+    RetryLast
+    ThinkingOverride { full: bool }
+   Cancel
+   Stop
+}
+
+/// What one engine session produced. The frontend formats the final text
+/// and usage summary; `failed` carries the run-level error (bootstrap
+/// failure, provider error, turn-limit stop, cancel) when the session did
+/// not complete cleanly.
+pub struct EngineSessionReport {
+    pub failed: Option<str>
+    pub turns: u64
+    pub final_text: str
+    pub session_path: str
+    pub usage: UsageTotals
+    pub usage_cost: Option<UsageCost>
+}
+
+/// Per-turn result: completion state plus the mutation-returned accounting
+/// (the ledger and token stats move into the turn and back out).
+struct EngineTurnOutcome {
+    completed: bool
+    cancelled: bool
+    failure: Option<str>
+    queued: bool
+    usage_ledger: UsageLedger
+    token_stats: TokenStats
+}
+
+priv fn engine_report_failed(move message: str) -> EngineSessionReport {
+    EngineSessionReport {
+        failed: .Some(message),
+        turns: 0u64,
+        final_text: "",
+        session_path: "",
+        usage: UsageLedger.totals(UsageLedger.new()),
+        usage_cost: .None,
+    }
+}
+
+priv fn engine_event(event_sink: std.sync.Sink<Event>, move event: Event) {
+    let _ = event_sink.send(event)
+}
+
+/// Reload the effective layered config for a config path; on any load
+/// failure keep the current config (same policy as the TUI producer).
+priv fn engine_reload_config(config_path: str, fallback: Config) -> Config needs { std.sys.Env, std.sys.Fs } {
+    if config_path.is_empty() {
+        return fallback.clone()
+    }
+    match load_layered_config(config_path.clone()) {
+        .Ok { value } => return value.effective,
+        .Err { .. } => fallback.clone(),
+    }
+}
+
+priv fn engine_provider_label(config: Config) -> str {
+    if config.resolved_provider_profile() is .Some(profile) {
+        return profile.id
+    }
+    config.provider.clone()
+}
+
+/// Sanction the prefix guard for a model/provider identity change after a
+/// reload (copy of the TUI producer helper).
+priv fn engine_reconcile_prefix_identity(
+    mut prefix_monitor: PrefixRuntime,
+    mut seen_model: str,
+    mut seen_provider: str,
+    config: Config
+) -> bool {
+    let model = config.model.clone()
+    let provider = engine_provider_label(config)
+    if model == seen_model && provider == seen_provider {
+        return false
+    }
+    let _ = prefix_monitor.invalidate_for_model_switch(model.clone())
+    seen_model = model
+    seen_provider = provider
+    true
+}
+
+/// Drain the compaction entries the loop's on_compacted reported since the
+/// previous observation and sanction the next observation (last wins).
+priv fn engine_sanction_compacted_observation(
+    mut prefix_monitor: PrefixRuntime,
+    compaction_entries: std.sync.Channel<str>
+) -> Option<str> {
+    let last_entry: Option<str> = .None
+    loop {
+        match compaction_entries.try_recv() {
+            .Ok(entry) => last_entry = .Some(entry),
+            .Err(_) => break(),
+        }
+    }
+    if last_entry is .Some(entry) {
+        let _ = prefix_monitor.invalidate_for_compaction(entry.clone())
+        return .Some(entry)
+    }
+    .None
+}
+
+/// The tool specs for one config: the default tools plus any MCP-served
+/// tools. MCP load warnings surface as Notice events.
+priv fn engine_build_specs(config: Config, hook_env: view std.sys.EnvMap, event_sink: std.sync.Sink<Event>) -> Vec<ToolSpec> needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Clock, http.Client } fails { std.json.Bad } {
+    let specs = default_tool_specs_for(config)?
+    let loaded = mcp_bridge_load(hook_env)
+    for warning in loaded.warnings {
+        engine_event(event_sink, Event.Notice { text: "MCP: ${warning}" })
+    }
+    loaded.specs.drain_with { move spec => specs.push(spec) }
+    specs
+}
+
+priv fn engine_goal_mode_specs(move specs: Vec<ToolSpec>, goal: Option<Goal>, config: view Config) -> Vec<ToolSpec> {
+    let visible = match goal {
+        .Some(value) => goal_tool_visible(value),
+        .None => false,
+    }
+    if !visible || !config.goal_enabled || !tool_lists_allow(config.tools_enabled.clone(), config.tools_disabled.clone(), "goal") {
+        return specs
+    }
+    let out = specs
+    out.push(goal_tool_spec())
+    out
+}
+
+priv fn engine_plan_mode_specs(move specs: Vec<ToolSpec>, enabled: bool) -> Vec<ToolSpec> {
+    if !enabled {
+        return specs
+    }
+    let out: Vec<ToolSpec> = []
+    let i = 0u64
+    while i < specs.len() {
+        let .Some(spec) = specs.get_cloned(i) else { break }
+        if tool_tier(resolve_tool_name(spec.name.clone())) == ToolTier.Read {
+            out.push(spec)
+        }
+        i += 1u64
+    }
+    out
+}
+
+/// Mid-turn follow-up injection: prompts submitted while a turn runs join
+/// the live conversation after the current tool batch; Cancel flips the
+/// cancel flag; every other command is parked for the supervisor loop to
+/// process between turns (a parked control fences later prompts).
+priv fn engine_drain(
+    mut conv: Conversation,
+    command_ch: std.sync.Channel<EngineCommand>,
+    deferred_ch: std.sync.Channel<EngineCommand>,
+    cancel_flag: std.sync.Atomic<u64>,
+    hook_env: std.sys.EnvMap,
+    magic_tools: Vec<str>,
+    event_sink: std.sync.Sink<Event>
+) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    if deferred_ch.len() > 0u64 { return }
+    while !std.tasks.scope_cancelled() {
+        match command_ch.try_recv() {
+            .Ok(EngineCommand.Prompt { text }) => {
+                let prompt_hooks = hooks_user_prompt_submit(text, hook_env)
+                if prompt_hooks.block is .Some(reason) {
+                    engine_event(event_sink, Event.PromptRejected { reason })
+                } else {
+                    append_user_with_magic_notices(mut conv, text.clone(), magic_tools)
+                    hooks_append_context_notice(mut conv, "UserPromptSubmit", prompt_hooks.notes)
+                    engine_event(event_sink, Event.PromptInjected { text })
+                }
+            },
+            .Ok(EngineCommand.Cancel) => {
+                let _ = cancel_flag.store(ENGINE_TURN_CANCELLED, .SeqCst)
+            },
+            .Ok(other) => {
+                let _ = deferred_ch.try_send(other)
+                break()
+            },
+            .Err(_) => break(),
+        }
+    }
+}
+
+
+/// One turn of the engine loop (the TUI producer equivalent, minus UI):
+/// wakes the goal, applies the goal-mode spec filter, wires the
+/// per-turn compaction/advisor streams, runs the aligned loop with the
+/// in-process subagent supervisor under a watchdog scope insider the env
+/// overlay (so the loop observes the token the watchdog cancels), then
+/// records goal usage, applies the goal-continuation tail and returns
+/// the outcome. The accounting values move in and return through the
+/// outcome; conversation, prefix monitor and journal cursor are mutated
+/// in place (caller-owned).
+priv fn engine_turn(
+    mut conversation: Conversation,
+    mut run: RunConfig,
+    config: Config,
+    specs: Vec<ToolSpec>,
+    api_key: str,
+    session_path: str,
+    mut prefix_monitor: PrefixRuntime,
+    mut journal_cursor: JournalCursor,
+    command_ch: std.sync.Channel<EngineCommand>,
+    deferred_ch: std.sync.Channel<EngineCommand>,
+    cancel_flag: std.sync.Atomic<u64>,
+    hook_env: std.sys.EnvMap,
+    event_sink: std.sync.Sink<Event>,
+    compaction_entries: std.sync.Channel<str>,
+    compaction_sink: std.sync.Sink<str>,
+    config_path: str,
+    token_stats_path: str
+) -> EngineTurnOutcome needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Clock, http.Client, std.sys.Env } {
+    // Mark the turn active so the frontend Esc handler (compare_exchange
+    // ACTIVE -> CANCELLED) and the EngineCommand.Cancel arm can cancel it;
+    // the tail resets to IDLE when the turn settles.
+    let _ = cancel_flag.store(ENGINE_TURN_ACTIVE, .SeqCst)
+    let active_goal: Option<Goal> = if config.goal_enabled { goal_read(session_path.clone()) } else { .None }
+    conversation.goal_context = goal_context_for(active_goal.clone())
+    let active_specs = engine_goal_mode_specs(specs.clone(), active_goal.clone(), config)
+    run.tool_specs_json = std.json.encode(active_specs)
+    let compaction_facts = config.compaction_loop_facts()
+    let compaction_config = config.compaction_request_config()
+    let compaction_api_key = runtime_api_key(compaction_config.clone())
+    let advisor_resolution = config.resolve_advisor(std.sys.Env.var(ADVISOR_ENV_OVERRIDE_NAME))
+    let advisor_model: str = advisor_resolution.model ?? ""
+    let advisor_facts: Option<AdvisorRuntimeConfig> = if advisor_resolution.active && !advisor_model.is_empty() {
+        .Some(AdvisorRuntimeConfig { enabled: true, model: advisor_model.clone(), ..AdvisorRuntimeConfig.disabled() })
+    } else {
+        .None
+    }
+    let advisor_config = config.clone()
+    advisor_config.model = advisor_model.clone()
+    let advisor_api_key = runtime_api_key(advisor_config.clone())
+    let magic_tools = magic_keyword_tools_from_specs(active_specs.view_of())
+    let usage_ledger = UsageLedger.new()
+    let token_stats = load_token_stats(token_stats_path.clone())
+    let turn_failed = false
+    let provider_message: Option<str> = .None
+    let goal_tokens = 0u64
+    let goal_started_ns = std.time.wall_ns()
+    let turn_patch = try {
+        let mut_patch = std.sys.EnvPatch.new().set("HARNESS_CONFIG_PATH", config_path.clone())?
+        if config.session_id.is_empty() {
+            mut_patch
+        } else {
+            mut_patch.set("HARNESS_SESSION_ID", config.session_id.clone())?
+        }
+    } catch {
+        std.Malformed { .. } => std.sys.EnvPatch.new(),
+    }
+    let completed = provide { std.sys.Env.Overlay(turn_patch) } {
+        scope {
+            let turn_token = std.tasks.scope_token()
+            let done = std.sync.Atomic.new<u64>(0)
+            let watchdog = fork {
+                while done.load(.SeqCst) == 0u64 {
+                    if cancel_flag.load(.SeqCst) == ENGINE_TURN_CANCELLED {
+                        turn_token.cancel()
+                        break()
+                    }
+                    let slept = try { std.tasks.sleep(std.time.millis(ENGINE_CANCEL_WATCHDOG_MS))?; true } catch { std.tasks.Cancelled { .. } => false }
+                    if !slept { break() }
+                }
+            }
+            let result: bool = try {
+                run_agent_persistent_batch_compaction_advisor_observed_with_follow_up_aligned(
+                    mut conversation, run,
+                    { (c: view Conversation, _: RunConfig) -> StreamBatch =>
+                        let _ = engine_sanction_compacted_observation(mut prefix_monitor, compaction_entries)
+                        let observation: Option<PrefixObservation> = try {
+                            .Some(observe_turn(mut prefix_monitor, c, config, active_specs.view_of(), .None)?)
+                        } catch {
+                            std.json.Bad { .. } => .None,
+                        }
+                        if observation is .Some(value) && value.drift is .Some(drift) {
+                            engine_event(event_sink, Event.Notice { text: engine_prefix_drift_status_text(drift.kind.clone()) })
+                        }
+                        stream_completion_batch_observed(c, config, active_specs.view_of(), api_key, { (stream_event: view StreamEvent) -> std.Result<(), AgentError> =>
+                            if cancel_flag.load(.SeqCst) == ENGINE_TURN_CANCELLED {
+                                return .Err(AgentError.Cancelled)
+                            }
+                            match stream_event {
+                                .Text { delta } => {
+                                    engine_event(event_sink, Event.Text { delta: delta.clone() })
+                                    .Ok(())
+                                },
+                                .Reasoning { delta } => {
+                                    engine_event(event_sink, Event.Reasoning { delta: delta.clone() })
+                                    .Ok(())
+                                },
+                                .Usage { usage } => {
+                                    goal_tokens += usage.prompt_tokens + usage.completion_tokens
+                                    usage_ledger = UsageLedger.record(usage_ledger.clone(), config.model.clone(), usage)
+                                    token_stats = TokenStats.record(token_stats.clone(), usage, usage_is_local(config, config.model.clone()))
+                                    let _ = try { save_token_stats(token_stats_path.clone(), token_stats.clone())? } catch { std.sys.IoError { .. } => () }
+                                    engine_event(event_sink, Event.Usage { usage: usage, model: config.model.clone() })
+                                    .Ok(())
+                                },
+                                .Error { message } => if provider_context_overflow(message) { .Ok(()) } else {
+                                    engine_event(event_sink, Event.Error { message: message.clone() })
+                                    .Ok(())
+                                },
+                                _ => .Ok(()),
+                            }
+                        }, || -> bool { cancel_flag.load(.SeqCst) == ENGINE_TURN_CANCELLED })
+                    },
+                    { (c: view Conversation) -> StreamBatch => stream_completion_batch(c, compaction_config, [], compaction_api_key) },
+                    advisor_facts,
+                    { (c: view Conversation) -> StreamBatch => stream_completion_batch(c, advisor_config.clone(), [], advisor_api_key.clone()) },
+                    { (move event: Event) -> std.Result<(), AgentError> =>
+                        match event {
+                            .Text { .. } => .Ok(()),
+                            .Done => .Ok(()),
+                            _ => { engine_event(event_sink, event); .Ok(()) },
+                        }
+                    },
+                    session_path, compaction_facts,
+                    { (move entry_id: str) -> std.Result<(), AgentError> => {
+                        let _ = compaction_sink.try_send(entry_id.clone())
+                        engine_event(event_sink, Event.Notice { text: compaction_status_text(entry_id) })
+                        .Ok(())
+                    } },
+                    { (mut conv: Conversation) -> () => engine_drain(mut conv, command_ch, deferred_ch, cancel_flag, hook_env, magic_tools.clone(), event_sink) },
+                    mut journal_cursor,
+                    { (request: view CompactionSummaryRequest) -> StreamBatch => stream_completion_batch(request.conversation, compaction_config, request.specs.view_of(), compaction_api_key) }
+                )?
+            } catch {
+                AgentError.Provider { message } => {
+                    turn_failed = true
+                    provider_message = .Some(message.clone())
+                    engine_event(event_sink, Event.Error { message })
+                    false
+                },
+                AgentError.Cancelled => false,
+            }
+            done.store(1, .SeqCst)
+            let _ = std.tasks.Task.join(move watchdog)
+            result
+        }
+    }
+    let cancelled = cancel_flag.load(.SeqCst) == ENGINE_TURN_CANCELLED
+    let _ = cancel_flag.store(ENGINE_TURN_IDLE, .SeqCst)
+    if cancelled {
+        engine_event(event_sink, Event.TurnCancelled)
+    }
+    let goal_elapsed_seconds = std.i64.to_u64((std.time.wall_ns() - goal_started_ns) / 1_000_000_000i64)
+    let _ = goal_record_usage(session_path.clone(), goal_tokens, goal_elapsed_seconds)
+    let turn_limit_notice = producer_turn_limit_notice(completed, turn_failed, cancelled, run.max_turns)
+    if turn_limit_notice is .Some(notice) {
+        engine_event(event_sink, Event.Error { message: notice.clone() })
+    } else {
+    }
+    let queued = false
+    if completed && !cancelled && command_ch.len() == 0u64 && deferred_ch.len() == 0u64 {
+        let latest = goal_read(session_path.clone())
+        if latest is .Some(value) && value.status == GOAL_BUDGET_LIMITED && active_goal is .Some(before) && before.status == GOAL_ACTIVE {
+            engine_event(event_sink, Event.Notice { text: "Goal budget exhausted; use /goal budget <N|off> to continue or /goal show for details" })
+        }
+        if latest is .Some(value) && goal_is_continuable(value) && conversation.goal_continuations < 8u64 && (conversation.goal_continuations == 0u64 || goal_continuation_activity(conversation.clone()) != conversation.goal_last_activity) {
+            let _ = deferred_ch.try_send(EngineCommand.GoalContinuation { text: goal_continuation_prompt(value) })
+            conversation.goal_last_activity = goal_continuation_activity(conversation.clone())
+            conversation.goal_continuations += 1u64
+            queued = true
+        }
+    }
+    let stop_hooks: Option<HookLifecycleOutcome> = if completed && !cancelled { .Some(hooks_stop("{\"turns\":${conversation.turns}}", std.sys.Env.snapshot())) } else { .None }
+    if stop_hooks is .Some(hooks) && hooks.block is .Some(reason) {
+        engine_event(event_sink, Event.Error { message: reason.clone() })
+        let _ = cancel_flag.store(ENGINE_TURN_IDLE, .SeqCst)
+        return EngineTurnOutcome { completed: false, cancelled: cancelled, failure: .Some(reason.clone()), queued: false, usage_ledger: usage_ledger, token_stats: token_stats }
+    }
+    if stop_hooks is .Some(hooks) {
+        for note in hooks.notes.view_of() {
+            let note_text = rainbowblood.memory_bound_chars(note, HOOKS_CONTEXT_MAX_CHARS)
+            engine_event(event_sink, Event.Notice { text: "stop hook: ${note_text}" })
+        }
+    }
+    let failure: Option<str> = if provider_message is .Some(message) {
+        .Some(message.clone())
+    } else if cancelled {
+        .Some("cancelled")
+    } else if turn_limit_notice is .Some(notice) {
+        .Some(notice.clone())
+    } else {
+        .None
+    }
+    EngineTurnOutcome {
+        completed: completed,
+        cancelled: cancelled,
+        failure: failure,
+        queued: queued,
+        usage_ledger: usage_ledger,
+        token_stats: token_stats,
+    }
+}
+
+priv fn engine_prefix_drift_status_text(kind: str) -> str {
+    "prefix drift: ${kind}"
+}
+
+/// The last assistant message's content (backward scan), for the final
+/// text a headless frontend reports.
+priv fn engine_last_assistant_text(conversation: Conversation) -> str {
+    let position = conversation.messages.len()
+    while position > 0u64 {
+        position = position - 1u64
+        if conversation.messages[position].role == "assistant" {
+            return conversation.messages[position].content.clone()
+        }
+    }
+    ""
+}
+
+/// The engine supervisor loop: consumes EngineCommand until the command
+/// channel closes or Stop arrives, running one turn per prompt (with
+/// goal-continuation and mid-turn drain handling), and returns the
+/// session report. Runs inside a fork the frontend owns; only the two
+/// channels are captured. SessionStart is the first command and boots the
+/// session (config load, overrides, lease, hooks, conversation, goal,
+/// specs, prompt append, env patch); every other command is ignored until
+/// it arrives.
+priv fn engine_drop_failed_assistant_tail(mut conversation: Conversation) {
+    let dropped = false
+    let continue_loop = true
+    while continue_loop && conversation.messages.len() > 0u64 {
+        let last_index = conversation.messages.len() - 1u64
+        let last = conversation.messages[last_index].clone()
+        if last.role == "assistant" && (last.stop_reason is .Some("error") || last.stop_reason is .Some("aborted")) {
+            let _ = try { conversation.messages.pop()? } catch { std.NotFound { .. } => break() }
+            dropped = true
+        } else {
+            break()
+        }
+    }
+    if dropped && conversation.turns > 0u64 {
+        conversation.turns = conversation.turns - 1u64
+    }
+}
+
+pub fn run_engine_session_loop(command_ch: std.sync.Channel<EngineCommand>, event_sink: std.sync.Sink<Event>, cancel_flag: std.sync.Atomic<u64>) -> EngineSessionReport needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks, std.sys.Clock, http.Client } {
+    let report = scope {
+    let deferred_ch = std.sync.Channel.unbounded<EngineCommand>()
+    let compaction_entries = std.sync.Channel.unbounded<str>()
+   let compaction_sink = compaction_entries.sink()
+   let hook_env = std.sys.Env.snapshot()
+    let prefix_monitor = PrefixRuntime.new()
+    let journal_cursor = JournalCursor.new()
+    let usage_ledger = UsageLedger.new()
+    let token_stats_path = rainbowblood_token_stats_path()
+    let token_stats = load_token_stats(token_stats_path.clone())
+    let supervisor_stop = std.sync.Atomic.new<u64>(0)
+    let supervisor_env = std.sys.Env.snapshot()
+    let supervisor = fork { subagent_supervisor_run(supervisor_stop, supervisor_env.clone()) }
+    let started = false
+    let failed: Option<str> = .None
+    let last_failure: Option<str> = .None
+    let config = Config.default()
+    let conversation = Conversation.new("", 0u64)
+    let active_goal: Option<Goal> = .None
+    let specs: Vec<ToolSpec> = []
+    let api_key: str = ""
+    let engine_config_path: str = ""
+    let launch_overrides = LaunchOverrides.empty()
+    let plan_mode = false
+    let seen_model: str = ""
+    let seen_provider: str = ""
+   let last_prompt: str = ""
+    let thinking_override: Option<bool> = .None
+   let lease: Option<std.sys.Fs.Lock> = .None
+    loop {
+        let next: Option<EngineCommand> = match deferred_ch.try_recv() {
+            .Ok(command) => .Some(command),
+            .Err(_) => try { .Some(std.sync.Channel.recv(command_ch)?) } catch { std.sync.ChannelClosed {} => .None },
+        }
+        let .Some(command) = next else { break() }
+        match command {
+            EngineCommand.SessionStart { config_path, prompt, model_override, provider_override, overrides } => {
+                if started { continue() }
+                let loaded = match load_layered_config(config_path.clone()) {
+                    .Ok(layered) => layered.effective.clone(),
+                    .Err(error) => {
+                        let message = ConfigLayerError.message(error)
+                        failed = .Some(message.clone())
+                        engine_event(event_sink, Event.Error { message })
+                        engine_event(event_sink, Event.Done)
+                        break()
+                    },
+                }
+                config = loaded
+                engine_config_path = config_path.clone()
+                launch_overrides = overrides
+                apply_launch_overrides(mut config, launch_overrides)
+                if config.session_path.is_empty() && config.session_id.is_empty() {
+                    config.session_id = session_id_from_path("${engine_config_path}:${std.sys.Process.pid()}:${std.sys.Clock.now()}")
+                }
+                if model_override is .Some(value) {
+                    config = Config.select_model(move config, value.clone())
+                }
+                if provider_override is .Some(value) {
+                    if config.qualified_model_provider(config.model) is .Some(selected) && selected.id != value {
+                        let message = "--provider '${value}' conflicts with model route '${selected.id}'"
+                        failed = .Some(message.clone())
+                        engine_event(event_sink, Event.Error { message })
+                        engine_event(event_sink, Event.Done)
+                        break()
+                    }
+                    let named = false
+                    for profile in config.providers {
+                        if profile.id == value {
+                            if profile.disabled {
+                                let message = "provider '${value}' is disabled"
+                                failed = .Some(message.clone())
+                                engine_event(event_sink, Event.Error { message })
+                                engine_event(event_sink, Event.Done)
+                                break()
+                            }
+                            named = true
+                            break()
+                        }
+                    }
+                    if named {
+                        config.active_provider = value.clone()
+                    } else {
+                        if ProviderKind.from_str(value).is_none() {
+                            let message = "unknown provider '${value}'"
+                            failed = .Some(message.clone())
+                            engine_event(event_sink, Event.Error { message })
+                            engine_event(event_sink, Event.Done)
+                            break()
+                        }
+                        config.active_provider = ""
+                        config.provider = value.clone()
+                    }
+                }
+                if !config.session_path.is_empty() && session_workspace_mismatch(config.session_path.clone()) is .Some(workspace) {
+                    let message = "session belongs to ${workspace}; restart with --cwd \"${workspace}\" to work in that directory"
+                    failed = .Some(message.clone())
+                    engine_event(event_sink, Event.Error { message })
+                    engine_event(event_sink, Event.Done)
+                    break()
+                }
+                api_key = runtime_api_key(config.clone())
+                let session_hooks = hooks_session_start(hook_env)
+                if session_hooks.block is .Some(reason) {
+                    failed = .Some(reason.clone())
+                    engine_event(event_sink, Event.Error { message: reason })
+                    engine_event(event_sink, Event.Done)
+                    break()
+                }
+                let prompt_hooks = hooks_user_prompt_submit(prompt, hook_env)
+                if prompt_hooks.block is .Some(reason) {
+                    failed = .Some(reason.clone())
+                    engine_event(event_sink, Event.Error { message: reason })
+                    engine_event(event_sink, Event.Done)
+                    break()
+                }
+                conversation = if config.session_path.is_empty() {
+                    Conversation.new("", config.max_turns)
+                } else {
+                    let exists: bool = try { std.sys.Fs.exists(config.session_path.clone())? } catch { std.sys.IoError { .. } => false }
+                    if exists {
+                        let loaded = try { load_conversation(config.session_path.clone())? } catch {
+                            std.sys.IoError { .. } => { failed = .Some("cannot load session journal"); engine_event(event_sink, Event.Error { message: "cannot load session journal" }); engine_event(event_sink, Event.Done); break() },
+                            std.Malformed { .. } => { failed = .Some("cannot load session journal"); engine_event(event_sink, Event.Error { message: "cannot load session journal" }); engine_event(event_sink, Event.Done); break() },
+                            std.json.Bad { .. } => { failed = .Some("cannot load session journal"); engine_event(event_sink, Event.Error { message: "cannot load session journal" }); engine_event(event_sink, Event.Done); break() },
+                        }
+                        loaded.max_turns = config.max_turns
+                        loaded
+                    } else {
+                        Conversation.new("", config.max_turns)
+                    }
+                }
+                active_goal = if config.goal_enabled { goal_read(config.session_path.clone()) } else { .None }
+                conversation.goal_context = goal_context_for(active_goal.clone())
+                let _ = sync_conversation_prompt(mut conversation, config.clone(), engine_config_path.clone(), false)
+                let loaded_specs = try { engine_build_specs(config.clone(), hook_env, event_sink)? } catch {
+                    std.json.Bad { .. } => {
+                        failed = .Some("could not build task tool specs")
+                        engine_event(event_sink, Event.Error { message: "could not build task tool specs" })
+                        engine_event(event_sink, Event.Done)
+                        break()
+                    },
+                }
+                specs = loaded_specs
+                if goal_visible_for(active_goal.clone()) && config.goal_enabled && tool_lists_allow(config.tools_enabled.clone(), config.tools_disabled.clone(), "goal") {
+                    specs.push(goal_tool_spec())
+                }
+                append_user_with_magic_notices(mut conversation, prompt.clone(), magic_keyword_tools_from_specs(specs.view_of()))
+                hooks_append_context_notice(mut conversation, "SessionStart", session_hooks.notes)
+                hooks_append_context_notice(mut conversation, "UserPromptSubmit", prompt_hooks.notes)
+                let acquire_failed: Option<str> = .None
+                match move lease {
+                    .Some(lock) => std.sys.Fs.Lock.release(move lock),
+                    .None => (),
+                }
+                lease = try { acquire_session_lease(config.session_path.clone())? } catch {
+                    std.sys.IoError { kind, .. } => {
+                        acquire_failed = .Some(if kind is .WouldBlock { "session is already open for writing" } else { "cannot lock the session journal" })
+                        .None
+                    },
+                }
+               if acquire_failed is .Some(message) {
+                   failed = .Some(message.clone())
+                   engine_event(event_sink, Event.Error { message })
+                   engine_event(event_sink, Event.Done)
+                   break()
+               }
+                let bookmark = workspace_bookmark()
+                remember_workspace_session(bookmark, config.session_path.clone())
+               seen_model = config.model.clone()
+                seen_provider = engine_provider_label(config.clone())
+                started = true
+                let thinking_now = thinking_override ?? (config.resolved_thinking_display() == "full")
+                let tool_minimal_now = config.resolved_tool_display() == "minimal"
+                engine_event(event_sink, Event.TranscriptReset { text: render_conversation_history(conversation.clone(), thinking_now, tool_minimal_now) })
+                engine_event(event_sink, Event.SessionChanged { path: config.session_path.clone(), title: conversation_display_title(conversation.clone()), resumed: false })
+                if !prompt.is_empty() {
+                    last_prompt = prompt.clone()
+                    let run = config.run_config()
+                    run.plan_mode = plan_mode
+                    conversation.max_turns = run.max_turns
+                    engine_event(event_sink, Event.TurnStarted { model: config.model.clone(), provider: config.provider.clone() })
+                    let outcome = engine_turn(mut conversation, mut run, config.clone(), engine_plan_mode_specs(specs.clone(), plan_mode), api_key.clone(), config.session_path.clone(), mut prefix_monitor, mut journal_cursor, command_ch, deferred_ch, cancel_flag, hook_env.clone(), event_sink, compaction_entries, compaction_sink, engine_config_path.clone(), token_stats_path.clone())
+                    usage_ledger = outcome.usage_ledger
+                    token_stats = outcome.token_stats
+                    if outcome.failure is .Some(message) { last_failure = .Some(message) }
+                    if !outcome.queued { engine_event(event_sink, Event.Done) }
+                }
+            },
+            EngineCommand.Prompt { text } => {
+                if !started { continue() }
+                conversation.goal_continuations = 0u64
+                conversation.goal_last_activity = ""
+                config = engine_reload_config(engine_config_path.clone(), config)
+                apply_launch_overrides(mut config, launch_overrides)
+                let _ = engine_reconcile_prefix_identity(mut prefix_monitor, mut seen_model, mut seen_provider, config.clone())
+                let run = config.run_config()
+                run.plan_mode = plan_mode
+                conversation.max_turns = run.max_turns
+                let loaded_specs = try { engine_build_specs(config.clone(), hook_env, event_sink)? } catch {
+                    std.json.Bad { .. } => {
+                        engine_event(event_sink, Event.Error { message: "could not build task tool specs" })
+                        engine_event(event_sink, Event.Done)
+                        continue()
+                    },
+                }
+                specs = loaded_specs
+                api_key = runtime_api_key(config.clone())
+                let _ = sync_conversation_prompt(mut conversation, config.clone(), engine_config_path.clone(), false)
+                let prompt_hooks = hooks_user_prompt_submit(text, hook_env)
+                if prompt_hooks.block is .Some(reason) {
+                    engine_event(event_sink, Event.PromptRejected { reason })
+                    engine_event(event_sink, Event.Error { message: "user instruction blocked by hook" })
+                    engine_event(event_sink, Event.Done)
+                    continue()
+                }
+                append_user_with_magic_notices(mut conversation, text.clone(), magic_keyword_tools_from_specs(specs.view_of()))
+                hooks_append_context_notice(mut conversation, "UserPromptSubmit", prompt_hooks.notes)
+                last_prompt = text.clone()
+                engine_event(event_sink, Event.PromptInjected { text })
+                engine_event(event_sink, Event.TurnStarted { model: config.model.clone(), provider: config.provider.clone() })
+                let outcome = engine_turn(mut conversation, mut run, config.clone(), engine_plan_mode_specs(specs.clone(), plan_mode), api_key.clone(), config.session_path.clone(), mut prefix_monitor, mut journal_cursor, command_ch, deferred_ch, cancel_flag, hook_env.clone(), event_sink, compaction_entries, compaction_sink, engine_config_path.clone(), token_stats_path.clone())
+                usage_ledger = outcome.usage_ledger
+                token_stats = outcome.token_stats
+                if outcome.failure is .Some(message) { last_failure = .Some(message) }
+                if !outcome.queued { engine_event(event_sink, Event.Done) }
+            },
+            EngineCommand.GoalContinuation { text } => {
+                if !started { continue() }
+                if command_ch.len() > 0u64 {
+                    engine_event(event_sink, Event.Done)
+                    continue()
+                }
+                let latest = goal_read(config.session_path.clone())
+                if latest is .Some(value) && goal_is_continuable(value) {
+                    conversation.goal_context = goal_context_for(latest.clone())
+                    append_user_with_magic_notices(mut conversation, text.clone(), magic_keyword_tools_from_specs(specs.view_of()))
+                    let run = config.run_config()
+                    run.plan_mode = plan_mode
+                    conversation.max_turns = run.max_turns
+                    engine_event(event_sink, Event.TurnStarted { model: config.model.clone(), provider: config.provider.clone() })
+                    let outcome = engine_turn(mut conversation, mut run, config.clone(), engine_plan_mode_specs(specs.clone(), plan_mode), api_key.clone(), config.session_path.clone(), mut prefix_monitor, mut journal_cursor, command_ch, deferred_ch, cancel_flag, hook_env.clone(), event_sink, compaction_entries, compaction_sink, engine_config_path.clone(), token_stats_path.clone())
+                    usage_ledger = outcome.usage_ledger
+                    token_stats = outcome.token_stats
+                    if outcome.failure is .Some(message) { last_failure = .Some(message) }
+                    if !outcome.queued { engine_event(event_sink, Event.Done) }
+                } else {
+                    conversation.goal_context = ""
+                    engine_event(event_sink, Event.Done)
+                }
+            },
+            EngineCommand.ReloadConfig => {
+                if !started { continue() }
+                config = engine_reload_config(engine_config_path.clone(), config)
+                apply_launch_overrides(mut config, launch_overrides)
+                let _ = engine_reconcile_prefix_identity(mut prefix_monitor, mut seen_model, mut seen_provider, config.clone())
+                let run = config.run_config()
+                run.plan_mode = plan_mode
+                conversation.max_turns = run.max_turns
+                let loaded_specs = try { engine_build_specs(config.clone(), hook_env, event_sink)? } catch {
+                    std.json.Bad { .. } => {
+                        engine_event(event_sink, Event.Error { message: "could not build task tool specs" })
+                        engine_event(event_sink, Event.Done)
+                        continue()
+                    },
+                }
+                specs = loaded_specs
+                api_key = runtime_api_key(config.clone())
+                let _ = sync_conversation_prompt(mut conversation, config.clone(), engine_config_path.clone(), false)
+            },
+            EngineCommand.PlanMode { enabled } => {
+                if !started { continue() }
+                plan_mode = enabled
+                let _ = prefix_monitor.invalidate_for_request_change("plan-mode", if enabled { "on" } else { "off" })
+            },
+            EngineCommand.GoalMode { goal: next_goal } => {
+                if !started { continue() }
+                active_goal = if config.goal_enabled { next_goal } else { .None }
+                conversation.goal_context = goal_context_for(active_goal.clone())
+                conversation.goal_continuations = 0u64
+                conversation.goal_last_activity = ""
+                let _ = prefix_monitor.invalidate_for_request_change("goal-mode", if active_goal is .Some(_) { "active" } else { "inactive" })
+            },
+            EngineCommand.Compact => {
+                if !started { continue() }
+                cancel_flag.store(ENGINE_TURN_ACTIVE, .SeqCst)
+                let compaction_facts = config.compaction_loop_facts()
+                let compaction_config = config.compaction_request_config()
+                let compaction_api_key = runtime_api_key(compaction_config.clone())
+                let outcome = compact_conversation_now(conversation.clone(), compaction_facts, { (c: view Conversation) -> StreamBatch =>
+                    stream_completion_batch_observed(c, compaction_config, [], compaction_api_key.clone(), { (_: view StreamEvent) -> std.Result<(), AgentError> => if cancel_flag.load(.SeqCst) == ENGINE_TURN_CANCELLED { .Err(AgentError.Cancelled) } else { .Ok(()) } }, || -> bool { cancel_flag.load(.SeqCst) == ENGINE_TURN_CANCELLED })
+                }, config.session_path.clone(), specs.view_of(), { (request: view CompactionSummaryRequest) -> StreamBatch =>
+                    stream_completion_batch_observed(request.conversation, compaction_config, request.specs.view_of(), compaction_api_key.clone(), { (_: view StreamEvent) -> std.Result<(), AgentError> => if cancel_flag.load(.SeqCst) == ENGINE_TURN_CANCELLED { .Err(AgentError.Cancelled) } else { .Ok(()) } }, || -> bool { cancel_flag.load(.SeqCst) == ENGINE_TURN_CANCELLED })
+                })
+                let cancelled = cancel_flag.swap(ENGINE_TURN_IDLE, .SeqCst) == ENGINE_TURN_CANCELLED
+                match outcome {
+                   .Compacted { conversation: rewritten, entry_id } => {
+                       conversation = rewritten
+                       let _ = prefix_monitor.invalidate_for_compaction(entry_id.clone())
+                        engine_event(event_sink, Event.TranscriptReset { text: render_conversation_history(conversation.clone(), thinking_override ?? (config.resolved_thinking_display() == "full"), config.resolved_tool_display() == "minimal") })
+                       engine_event(event_sink, Event.Notice { text: compaction_status_text(entry_id) })
+                   },
+                    .Blocked { reason } => {
+                        if cancelled {
+                            engine_event(event_sink, Event.TurnCancelled)
+                        } else {
+                            engine_event(event_sink, Event.Error { message: reason })
+                        }
+                    },
+                    .Declined => {
+                        engine_event(event_sink, Event.Notice { text: "nothing to compact yet" })
+                    },
+                }
+                engine_event(event_sink, Event.Done)
+            },
+            EngineCommand.ClearContext => {
+                if !started { continue() }
+                let cleared: bool = try { append_conversation_clear(config.session_path.clone())?; true } catch {
+                    JournalWireError.PayloadNotObject { .. } => false,
+                    std.sys.IoError { .. } => false,
+                    std.Malformed { .. } => false,
+                }
+                if !cleared {
+                    engine_event(event_sink, Event.Error { message: "cannot clear context: session journal could not be updated" })
+                    engine_event(event_sink, Event.Done)
+                    continue()
+                }
+                conversation = Conversation.new(agent_system_prompt(config.clone(), engine_config_path.clone()), config.max_turns)
+               let _ = prefix_monitor.invalidate_for_request_change("context-reset", "context-cleared")
+               last_prompt = ""
+                engine_event(event_sink, Event.TranscriptReset { text: "" })
+               engine_event(event_sink, Event.Notice { text: "context cleared" })
+                engine_event(event_sink, Event.Done)
+            },
+            EngineCommand.ThinkingOverride { full } => {
+                if !started { continue() }
+                thinking_override = .Some(full)
+            },
+            EngineCommand.NewSession { path, title } => {
+                if !started { continue() }
+                match move lease {
+                    .Some(lock) => std.sys.Fs.Lock.release(move lock),
+                    .None => (),
+                }
+                let acquire_failed: Option<str> = .None
+                lease = try { acquire_session_lease(path.clone())? } catch {
+                    std.sys.IoError { kind, .. } => {
+                        acquire_failed = .Some(if kind is .WouldBlock { "cannot lock the new session journal" } else { "cannot lock the session journal" })
+                        .None
+                    },
+                }
+                if acquire_failed is .Some(message) {
+                    engine_event(event_sink, Event.SessionSwitchFailed { message })
+                    engine_event(event_sink, Event.Done)
+                    continue()
+                }
+                let bookmark = workspace_bookmark()
+                remember_workspace_session(bookmark, path.clone())
+                config.session_path = path.clone()
+                let run = config.run_config()
+                conversation = Conversation.new(agent_system_prompt(config.clone(), engine_config_path.clone()), run.max_turns)
+                let _ = prefix_monitor.invalidate_for_request_change("context-reset", "new-session")
+                plan_mode = false
+                active_goal = .None
+                conversation.goal_context = ""
+                conversation.goal_continuations = 0u64
+                conversation.goal_last_activity = ""
+                last_prompt = ""
+                engine_event(event_sink, Event.TranscriptReset { text: "" })
+                engine_event(event_sink, Event.SessionChanged { path: path.clone(), title, resumed: true })
+                engine_event(event_sink, Event.Notice { text: "new session ready" })
+                engine_event(event_sink, Event.Done)
+            },
+            EngineCommand.ResumeSession { path } => {
+                if !started { continue() }
+                if session_workspace_mismatch(path.clone()) is .Some(workspace) {
+                    let message = "session belongs to ${workspace}; restart with --cwd \"${workspace}\" to work in that directory"
+                    engine_event(event_sink, Event.SessionSwitchFailed { message })
+                    engine_event(event_sink, Event.Done)
+                    continue()
+                }
+                let same_path = (std.sys.Fs.resolve(path.clone()) ?? path.clone()) == (std.sys.Fs.resolve(config.session_path.clone()) ?? config.session_path.clone())
+                let next: Option<std.sys.Fs.Lock> = if same_path { .None } else {
+                    try { acquire_session_lease(path.clone())? } catch {
+                        std.sys.IoError { kind, .. } => {
+                            let message = if kind is .WouldBlock { "session is already open for writing" } else { "cannot lock the session journal" }
+                            engine_event(event_sink, Event.SessionSwitchFailed { message })
+                            engine_event(event_sink, Event.Done)
+                            continue()
+                        },
+                    }
+                }
+                let loaded: Option<Conversation> = try { .Some(load_conversation(path.clone())?) } catch {
+                    std.sys.IoError { .. } => .None,
+                    std.Malformed { .. } => .None,
+                    std.json.Bad { .. } => .None,
+                }
+                let .Some(replacement) = loaded else {
+                    release_session_lease(move next)
+                    let message = "cannot resume ${path}: session is unavailable or invalid"
+                    engine_event(event_sink, Event.SessionSwitchFailed { message })
+                    engine_event(event_sink, Event.Done)
+                    continue()
+                }
+                if same_path {
+                    release_session_lease(move next)
+                } else {
+                    match move lease {
+                        .Some(lock) => std.sys.Fs.Lock.release(move lock),
+                        .None => (),
+                    }
+                    lease = next
+                }
+                let bookmark = workspace_bookmark()
+                remember_workspace_session(bookmark, path.clone())
+                config.session_path = path.clone()
+                replacement.max_turns = config.max_turns
+                let _ = sync_conversation_prompt(mut replacement, config.clone(), engine_config_path.clone(), false)
+                conversation = replacement
+                active_goal = if config.goal_enabled { goal_read(path.clone()) } else { .None }
+                conversation.goal_context = goal_context_for(active_goal.clone())
+                conversation.goal_continuations = 0u64
+                conversation.goal_last_activity = ""
+                let _ = prefix_monitor.invalidate_for_request_change("context-reset", "resume-session")
+                plan_mode = false
+                last_prompt = ""
+                engine_event(event_sink, Event.TranscriptReset { text: render_conversation_history(conversation.clone(), thinking_override ?? (config.resolved_thinking_display() == "full"), config.resolved_tool_display() == "minimal") })
+                engine_event(event_sink, Event.SessionChanged { path: path.clone(), title: conversation_display_title(conversation.clone()), resumed: true })
+                engine_event(event_sink, Event.Notice { text: render_resume_recap(conversation.clone()) })
+                engine_event(event_sink, Event.Done)
+            },
+            EngineCommand.CancelTask { id } => {
+                if !started { continue() }
+                let artifact_dir = if config.session_path.is_empty() { "" } else { "${config.session_path}.artifacts" }
+                if cancel_subagent(artifact_dir, id.clone()) {
+                    engine_event(event_sink, Event.Notice { text: "cancelled subagent ${id}".clone() })
+                } else {
+                    engine_event(event_sink, Event.Error { message: "cannot cancel subagent ${id} (missing, already settled, or signal failed)".clone() })
+                }
+                engine_event(event_sink, Event.Done)
+            },
+            EngineCommand.RetryLast => {
+                if !started { continue() }
+                if last_prompt.is_empty() {
+                    engine_event(event_sink, Event.Notice { text: "nothing to retry" })
+                    engine_event(event_sink, Event.Done)
+                    continue()
+                }
+                let prompt_hooks = hooks_user_prompt_submit(last_prompt.clone(), hook_env)
+                if prompt_hooks.block is .Some(reason) {
+                    engine_event(event_sink, Event.Error { message: reason })
+                    engine_event(event_sink, Event.Done)
+                    continue()
+                }
+                engine_drop_failed_assistant_tail(mut conversation)
+                let last_is_user = conversation.messages.len() > 0u64 && {
+                    let idx = conversation.messages.len() - 1u64
+                    conversation.messages[idx].role == "user" && conversation.messages[idx].content == last_prompt
+                }
+                if !last_is_user {
+                    append_user_with_magic_notices(mut conversation, last_prompt.clone(), magic_keyword_tools_from_specs(specs.view_of()))
+                }
+                let run = config.run_config()
+                run.plan_mode = plan_mode
+                conversation.max_turns = run.max_turns
+                engine_event(event_sink, Event.TurnStarted { model: config.model.clone(), provider: config.provider.clone() })
+                let outcome = engine_turn(mut conversation, mut run, config.clone(), engine_plan_mode_specs(specs.clone(), plan_mode), api_key.clone(), config.session_path.clone(), mut prefix_monitor, mut journal_cursor, command_ch, deferred_ch, cancel_flag, hook_env.clone(), event_sink, compaction_entries, compaction_sink, engine_config_path.clone(), token_stats_path.clone())
+                usage_ledger = outcome.usage_ledger
+                token_stats = outcome.token_stats
+                if outcome.failure is .Some(message) { last_failure = .Some(message) }
+                if !outcome.queued { engine_event(event_sink, Event.Done) }
+            },
+           EngineCommand.Cancel => {
+               if !started { continue() }
+               if cancel_flag.load(.SeqCst) == ENGINE_TURN_ACTIVE {
+                    cancel_flag.store(ENGINE_TURN_CANCELLED, .SeqCst)
+                }
+            },
+            EngineCommand.Stop => {
+                break()
+            },
+        }
+    }
+        supervisor_stop.store(1, .SeqCst)
+        let _ = std.tasks.Task.join(move supervisor)
+        release_session_lease(move lease)
+        std.sync.Sink.release(move compaction_sink)
+        std.sync.Channel.release(move compaction_entries)
+        std.sync.Channel.release(move deferred_ch)
+        let final_failed: Option<str> =
+            if !started {
+                if failed is .Some(message) { .Some(message.clone()) }
+                else if last_failure is .Some(message) { .Some(message.clone()) }
+                else { .Some("engine session ended before SessionStart") }
+            } else {
+                if failed is .Some(message) { .Some(message.clone()) } else { last_failure }
+            }
+        let final_report: EngineSessionReport = EngineSessionReport {
+            failed: final_failed,
+            turns: conversation.turns,
+            final_text: engine_last_assistant_text(conversation),
+            session_path: config.session_path.clone(),
+            usage: UsageLedger.totals(usage_ledger),
+            usage_cost: UsageLedger.total_cost(usage_ledger, config.model_prices.clone()),
+        }
+        final_report
+    }
+    report
+}
+
+/// Apply launch-only overrides to a loaded config in memory (never written to
+/// any file). Used by headless and TUI starts after every config reload.
+pub fn apply_launch_overrides(mut config: Config, overrides: view rainbowblood.LaunchOverrides) {
+    if overrides.max_turns is .Some(turns) {
+        config.max_turns = turns
+    }
+    if overrides.system_prompt is .Some(text) {
+        config.system_prompt_override = text.clone()
+    }
+    if overrides.append_system_prompt is .Some(text) {
+        config.system_prompt_append = text.clone()
+    }
+    if overrides.profile is .Some(name) {
+        // First-class user profile when the name exists in `profiles`; legacy
+        // fallback keeps setting the default task profile for configs that do
+        // not define user profiles yet.
+        let user_profile_exists = false
+        for profile in config.profiles {
+            if profile.name == name {
+                user_profile_exists = true
+                break()
+            }
+        }
+        if user_profile_exists {
+            match resolve_profile_chain(config.profiles.clone(), name.clone()) {
+                .Ok(chain) => {
+                    for item in chain {
+                        match apply_profile_settings(config.clone(), item.name.clone(), item.settings.clone()) {
+                            .Ok(value) => config = value,
+                            .Err(_) => {},
+                        }
+                    }
+                    config.active_profile = name.clone()
+                },
+                .Err(_) => {},
+            }
+        } else {
+            // Legacy fallback: no first-class user profile with this name, so
+            // route it as the default task profile. A matched user profile must
+            // not hijack default task-profile routing.
+            config.default_profile = name.clone()
+        }
+    }
+    if overrides.yolo {
+        config.tool_approval = ""
+    }
+}

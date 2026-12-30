@@ -1,0 +1,585 @@
+namespace rainbowblood
+
+@derive(std.Eq, std.Show)
+pub struct RawRow {
+    pub row_id: u64,
+    pub text: str,
+    /// OMP-style row tone carried through layout so the renderer can pick a
+    /// role surface without re-parsing the text: 0 = plain body, 1 = tool
+    /// success card, 2 = tool error card, 3 = edit success card, 4 = edit
+    /// error card, 5 = pending card.
+    pub tone: u8 = 0u8
+}
+
+// Structured transcript flow for the interactive TUI.
+//
+// Tool calls and edits are emitted as short-lived marker rows in the
+// transcript buffer and expanded at draw time to full-width bordered boxes.
+// Keeping the marker protocol separate from the stored frame text means the
+// transcript remains append-only and cheap, while boxes adapt to the current
+// terminal width and scroll/selection use the same RawRow pipeline as plain
+// text. Edit-like actions use a distinct double-line box and raised
+// background so they read differently from ordinary tool calls.
+
+pub const FLOW_MARKER: str = "\u{1e}BPFLOW|"
+
+/// True when one raw transcript row carries a flow-box marker.
+pub fn flow_is_marker(text: str) -> bool {
+    text.starts_with(FLOW_MARKER)
+}
+
+priv fn flow_marker_row(part: str, value: str) -> str {
+    "${FLOW_MARKER}${part}|${value}\n"
+}
+
+/// Removes the internal marker delimiter from user-visible values so output
+/// containing control bytes can never inject a new flow directive.
+priv fn flow_clean_field(text: str) -> str {
+    let clean = rainbowblood.sanitize_text(text.clone())
+    std.text.replace(std.text.replace(clean, "\u{1e}", ""), "\n", " ")
+}
+
+/// Clips one line to `max_bytes` on a UTF-8 boundary, appending an ellipsis.
+priv fn flow_clip_line(text: str, max_bytes: u64) -> str {
+    if text.len() <= max_bytes {
+        return text.clone()
+    }
+    let cut = std.text.floor_char_boundary(text, max_bytes)
+    "${text[0..cut]}…"
+}
+
+/// Encodes one tool/edit result block into marker rows. `kind` is `"tool"` or
+/// `"edit"`; `body_lines` are the call's input preview lines; `output`/`error`
+/// are already the tool result payload and are bounded to eight display lines.
+pub fn encode_flow_box(
+    kind: str,
+    title: str,
+    body_lines: Vec<str>,
+    ok: bool,
+    output: str,
+    error: str,
+    duration_ms: u64
+) -> str {
+    let out = std.text.with_capacity(256u64)
+    out.push(flow_marker_row("open", "${flow_clean_field(kind)}|${flow_clean_field(title)}"))
+    for line in body_lines {
+        out.push(flow_marker_row("body", flow_clean_field(line)))
+    }
+    let raw = if !ok {
+        if !error.is_empty() {
+            error.clone()
+        } else if !output.is_empty() {
+            output.clone()
+        } else {
+            "failed"
+        }
+    } else if !output.is_empty() {
+        output.clone()
+    } else {
+        "done"
+    }
+    let clean = rainbowblood.sanitize_text(move raw)
+    let trimmed = clean.trim()
+    let lines = std.text.split(trimmed.clone(), "\n")
+    let limit = 8u64
+    let i = 0u64
+    while i < lines.len() && i < limit {
+        out.push(flow_marker_row("out", flow_clip_line(lines[i].clone(), 240u64)))
+        i += 1
+    }
+    if i < lines.len() {
+        out.push(flow_marker_row("out", "… ${lines.len() - i} more lines"))
+    }
+    let ok_text = if ok { "1" } else { "0" }
+    out.push(flow_marker_row("foot", "${ok_text}|${duration_ms}"))
+    out
+}
+
+/// Encodes a tool/edit call that has started but has no result yet. Same shape
+/// as `encode_flow_box` minus the output section: the footer carries the
+/// pending ok-code `2` with no duration, so the block always terminates and the
+/// caller can swap these markers for a completed block once the call returns.
+pub fn encode_pending_flow_box(
+    kind: str,
+    title: str,
+    body_lines: Vec<str>
+) -> str {
+    let out = std.text.with_capacity(128u64)
+    out.push(flow_marker_row("open", "${flow_clean_field(kind)}|${flow_clean_field(title)}"))
+    for line in body_lines {
+        out.push(flow_marker_row("body", flow_clean_field(line)))
+    }
+    out.push(flow_marker_row("foot", "2|0"))
+    out
+}
+
+priv fn flow_kind_is_edit(kind: str) -> bool {
+    kind == "edit" || kind == "write" || kind == "patch"
+}
+
+priv fn flow_cells(text: str) -> u64 {
+    if text.is_empty() {
+        return 0u64
+    }
+    let cells: u64 = 0u64
+    for c: u32 in text.chars() {
+        cells += flow_cell_width(c)
+    }
+    cells
+}
+
+/// Display width of one codepoint, following Wcwidth (East Asian Wide/Fullwidth
+/// ranges are 2, everything else is 1).
+priv fn flow_cell_width(c: u32) -> u64 {
+    if c < 0x80u32 {
+        return 1u64
+    }
+    if (c >= 0x1100u32 && c <= 0x115fu32)
+        || (c >= 0x2e80u32 && c <= 0xa4cfu32)
+        || (c >= 0xac00u32 && c <= 0xd7a3u32)
+        || (c >= 0xf900u32 && c <= 0xfaffu32)
+        || (c >= 0xfe30u32 && c <= 0xfe4fu32)
+        || (c >= 0xff00u32 && c <= 0xff60u32)
+        || (c >= 0xffe0u32 && c <= 0xffe6u32)
+        || (c >= 0x20000u32 && c <= 0x2fffdu32)
+        || (c >= 0x30000u32 && c <= 0x3fffdu32)
+    {
+        return 2u64
+    }
+    1u64
+}
+
+/// Clips `text` to at most `max_cells` display cells on a UTF-8 boundary.
+priv fn flow_clip_cells(text: str, max_cells: u64) -> str {
+    if max_cells == 0u64 || text.is_empty() {
+        return ""
+    }
+    if flow_cells(text) <= max_cells {
+        return text.clone()
+    }
+    let len = text.len()
+    let best = 0u64
+    let i = 1u64
+    while i <= len {
+        if i < len && (text.byte(i) & 0xc0u8) == 0x80u8 {
+            i += 1u64
+            continue
+        }
+        if flow_cells(text[0u64..i]) > max_cells {
+            break()
+        }
+        best = i
+        i += 1u64
+    }
+    text[0u64..best].clone()
+}
+
+/// Pads `text` with spaces to exactly `cells` display cells (clipping first).
+priv fn flow_pad(text: str, cells: u64) -> str {
+    let fit = flow_clip_cells(text, cells)
+    let used = flow_cells(fit)
+    if used >= cells {
+        return fit
+    }
+    "${fit}${std.text.repeat(" ", cells - used)}"
+}
+
+/// Wraps one content line to the inner box width using the transcript's own
+/// word-wrap layout so wide/UTF-8 text never breaks the right border.
+priv fn flow_wrap_content(text: str, inner: u64) -> Vec<str> {
+    let width = if inner == 0u64 { 1u64 } else { inner }
+    let out: Vec<str> = []
+    for line in text.lines() {
+        let cur = ""
+        for word in line.split(" ") {
+            let sep = if cur.is_empty() { "" } else { " " }
+            if cur.len() + sep.len() + word.len() <= width || cur.is_empty() {
+                cur = "${cur}${sep}${word}"
+            } else {
+                if !cur.is_empty() { out.push(cur) }
+                if word.len() > width {
+                    let rest: str = word.clone()
+                    while rest.len() > width {
+                        out.push(rest[0u64..width].clone())
+                        rest = rest[width..].clone()
+                    }
+                    cur = rest
+                } else {
+                    cur = word.clone()
+                }
+            }
+        }
+        if !cur.is_empty() { out.push(cur) }
+    }
+    if out.len() == 0u64 {
+        out.push("")
+    }
+    out
+}
+
+/// One full-width border line, e.g. `╭─── title ─────╮` or `├─── Output ───┤`.
+/// Ensures the result is exactly `width` display cells by post-checking the
+/// computed width and adjusting the fill if necessary.
+priv fn flow_border_line(left: str, right: str, h: str, title: str, width: u64) -> str {
+    if width < 8u64 {
+        return "${left}${right}".clone()
+    }
+    let prefix = "${left}${std.text.repeat(h, 3u64)} "
+    let fixed = flow_cells(prefix) + 1u64 + flow_cells(right)
+    let avail = if width > fixed { width - fixed } else { 0u64 }
+    let label = flow_clip_cells(title, avail)
+    let label_w = flow_cells(label)
+    let fill = if avail > label_w { avail - label_w } else { 0u64 }
+    let result = "${prefix}${label} ${std.text.repeat(h, fill)}${right}"
+    // Post-check: ensure the result is exactly `width` cells. If not, adjust
+    // the fill by removing or adding characters. This handles cases where
+    // flow_cells() (wcwidth) doesn't match the terminal's actual rendering.
+    let actual = flow_cells(result.clone())
+    if actual > width {
+        // Too wide: trim fill characters from the end (before the right border)
+        let excess = actual - width
+        let h_len = std.text.repeat(h, 1u64).len()
+        let trim_count = (excess + h_len - 1u64) / h_len  // Round up
+        let new_fill = if fill > trim_count { fill - trim_count } else { 0u64 }
+        return "${prefix}${label} ${std.text.repeat(h, new_fill)}${right}"
+    } else if actual < width {
+        // Too narrow: add fill characters
+        let deficit = width - actual
+        let h_len = std.text.repeat(h, 1u64).len()
+        let add_count = deficit / h_len
+        return "${prefix}${label} ${std.text.repeat(h, fill + add_count)}${right}"
+    }
+    result
+}
+
+priv fn flow_footer_label(kind: str, ok_state: u8, duration_ms: u64) -> str {
+    let what = if flow_kind_is_edit(kind) { "edit" } else { "execute" }
+    if ok_state == 2u8 {
+        // Pending blocks have no result and no duration yet.
+        return "${what} · … running".clone()
+    }
+    let state = if ok_state == 1u8 { "✓ done" } else { "✘ failed" }
+    if duration_ms > 0u64 {
+        "${what} · ${state} · ⏱ ${rainbowblood.format_duration(duration_ms)}"
+    } else {
+        "${what} · ${state}"
+    }
+}
+
+priv const FLOW_ROW_ID_HIGH: u64 = 1u64 << 63u64
+priv const FLOW_ROW_INDEX_BITS: u64 = 20u64
+priv const FLOW_ROW_INDEX_MASK: u64 = (1u64 << FLOW_ROW_INDEX_BITS) - 1u64
+priv const FLOW_ROW_BASE_MASK: u64 = (1u64 << (63u64 - FLOW_ROW_INDEX_BITS)) - 1u64
+
+pub fn flow_generated_row_id(base: u64, index: u64) -> u64 {
+    FLOW_ROW_ID_HIGH | ((base & FLOW_ROW_BASE_MASK) << FLOW_ROW_INDEX_BITS) | (index & FLOW_ROW_INDEX_MASK)
+}
+
+priv fn flow_push_row(mut out: Vec<RawRow>, base_id: u64, line_index: u64, text: str) {
+    out.push(RawRow { row_id: flow_generated_row_id(base_id, line_index), text: text.clone() })
+}
+
+/// Tone-carrying variant: OMP tool cards take a success/error surface, so
+/// each generated line remembers which card it belongs to.
+priv fn flow_push_toned_row(mut out: Vec<RawRow>, base_id: u64, line_index: u64, text: str, tone: u8) {
+    out.push(RawRow { row_id: flow_generated_row_id(base_id, line_index), text: text.clone(), tone: tone })
+}
+
+priv fn flow_extend_rows(mut out: Vec<RawRow>, block: Vec<RawRow>) {
+    for row in block {
+        out.push(RawRow { row_id: row.row_id, text: row.text.clone(), tone: row.tone })
+    }
+}
+
+priv fn flow_render_block(
+    row_id: u64,
+    kind: str,
+    title: str,
+    body: Vec<str>,
+    output: Vec<str>,
+    ok_state: u8,
+    duration_ms: u64,
+    width: u64
+) -> Vec<RawRow> {
+    let out: Vec<RawRow> = []
+    let line_no = 0u64
+    let edit = flow_kind_is_edit(kind.clone())
+    let pending = ok_state == 2u8
+    let ok = ok_state != 0u8
+    let tone: u8 = if pending { 5u8 } else if edit {
+        if ok { 3u8 } else { 4u8 }
+    } else {
+        if ok { 1u8 } else { 2u8 }
+    }
+    let box_w = width
+    if width < 12u64 {
+        // Tiny terminal fallback: one compact titled line per block.
+        flow_push_toned_row(mut out, row_id, line_no, "⚙ ${title}", tone)
+        line_no += 1u64
+        for line in body {
+            flow_push_toned_row(mut out, row_id, line_no, "  │ ${line}", tone)
+            line_no += 1u64
+        }
+        if !pending {
+            for line in output {
+                flow_push_toned_row(mut out, row_id, line_no, "  │ ${line}", tone)
+                line_no += 1u64
+            }
+        }
+        return out
+    }
+    let tl = if edit { "╔" } else { "╭" }
+    let tr = if edit { "╗" } else { "╮" }
+    let bl = if edit { "╚" } else { "╰" }
+    let br = if edit { "╝" } else { "╯" }
+    let vert = if edit { "║" } else { "│" }
+    let htop = if edit { "═" } else { "─" }
+    let hsep_l = if edit { "╟" } else { "├" }
+    let hsep_r = if edit { "╢" } else { "┤" }
+    let hsep = if edit { "─" } else { "─" }
+    let inner = box_w - 4u64
+    flow_push_toned_row(mut out, row_id, line_no, flow_border_line(tl.clone(), tr.clone(), htop.clone(), title, box_w), tone)
+    line_no += 1u64
+    // Paths normally live in the header. Keep them readable when it clips.
+    if flow_cells(title) + 7u64 > box_w {
+        for piece in flow_wrap_content(title, inner) {
+            flow_push_toned_row(mut out, row_id, line_no, "${vert} ${flow_pad(piece, inner)} ${vert}", tone)
+            line_no += 1u64
+        }
+    }
+    for line in body {
+        for piece in flow_wrap_content(line, inner) {
+            flow_push_toned_row(mut out, row_id, line_no, "${vert} ${flow_pad(piece, inner)} ${vert}", tone)
+            line_no += 1u64
+        }
+    }
+    if !pending {
+        flow_push_toned_row(mut out, row_id, line_no, flow_border_line(hsep_l.clone(), hsep_r.clone(), hsep.clone(), "Output", box_w), tone)
+        line_no += 1u64
+        for line in output {
+            for piece in flow_wrap_content(line, inner) {
+                flow_push_toned_row(mut out, row_id, line_no, "${vert} ${flow_pad(piece, inner)} ${vert}", tone)
+                line_no += 1u64
+            }
+        }
+    }
+    flow_push_toned_row(mut out, row_id, line_no, flow_border_line(bl.clone(), br.clone(), htop.clone(), flow_footer_label(kind, ok_state, duration_ms), box_w), tone)
+    out
+}
+
+priv fn flow_find_pipe(text: str) -> Option<u64> {
+    match std.text.find_sub_in(text, 0u64, text.len(), "|") {
+        .Some(at) => .Some(at),
+        .None => .None,
+    }
+}
+
+/// Expands inline flow markers into width-aware bordered rows. Non-marker rows
+/// pass through untouched with their original row ids. Each generated box line
+/// gets a unique stable id derived from its opening row id, so drag/copy
+/// selection maps to the exact line without colliding with sibling lines.
+pub fn expand_flow_boxes(rows: Vec<RawRow>, width: u64) -> Vec<RawRow> {
+    let out: Vec<RawRow> = []
+    let in_block = false
+    let row_id: u64 = 0u64
+    let kind: str = "tool"
+    let title: str = ""
+    let body: Vec<str> = []
+    let outputs: Vec<str> = []
+    let ok_state: u8 = 1u8
+    let duration_ms: u64 = 0u64
+    for row in rows {
+        let text = row.text.clone()
+        if flow_is_marker(text.clone()) {
+            let rest = text[FLOW_MARKER.len()..text.len()].clone()
+            let pipe = flow_find_pipe(rest.clone()) ?? rest.len()
+            let part = rest[0u64..pipe].clone()
+            let value = if pipe < rest.len() { rest[pipe + 1u64..rest.len()].clone() } else { "" }
+            if part == "open" {
+                // A previous unterminated block still renders before the next
+                // block starts instead of being silently dropped.
+                if in_block {
+                    flow_extend_rows(mut out, flow_render_block(row_id, kind.clone(), title.clone(), body, outputs, ok_state, duration_ms, width))
+                }
+                in_block = true
+                row_id = row.row_id
+                kind = "tool"
+                title = ""
+                body = []
+                outputs = []
+                ok_state = 1u8
+                duration_ms = 0u64
+                let split = flow_find_pipe(value.clone()) ?? value.len()
+                if split > 0u64 {
+                    kind = value[0u64..split].clone()
+                }
+                if split < value.len() {
+                    title = value[split + 1u64..value.len()].clone()
+                } else if split == 0u64 && !value.is_empty() {
+                    title = value.clone()
+                }
+            } else if in_block {
+                if part == "body" {
+                    body.push(value)
+                } else if part == "out" {
+                    outputs.push(value)
+                } else if part == "foot" {
+                    let split = flow_find_pipe(value.clone()) ?? value.len()
+                    let ok_part = value[0u64..split].clone()
+                    ok_state = if ok_part == "1" { 1u8 } else if ok_part == "2" { 2u8 } else { 0u8 }
+                    if split < value.len() {
+                        let parsed: Option<u64> = try {
+                            .Some(std.text.parse_u64(value[split + 1u64..value.len()].clone())?)
+                        } catch {
+                            _ => .None,
+                        }
+                        duration_ms = parsed ?? 0u64
+                    }
+                }
+            }
+            continue
+        }
+        if in_block {
+            flow_extend_rows(mut out, flow_render_block(row_id, kind.clone(), title.clone(), body, outputs, ok_state, duration_ms, width))
+            in_block = false
+            body = []
+            outputs = []
+        }
+        out.push(RawRow { row_id: row.row_id, text, tone: row.tone })
+    }
+    if in_block {
+        flow_extend_rows(mut out, flow_render_block(row_id, kind, title, body, outputs, ok_state, duration_ms, width))
+    }
+    out
+}
+
+
+/// Kind classification for a tool call: edit/write operations get the distinct
+/// double-border, raised-background edit box; everything else uses the normal
+/// rounded tool box.
+pub fn flow_tool_kind(name: str) -> str {
+    if name == "edit" || name == "write" || name == "ast_edit" || name == "apply_patch" || name == "patch" || name == "hashline_edit" {
+        "edit"
+    } else {
+        "tool"
+    }
+}
+
+/// Human-facing action title shown on the top border of a tool box.
+pub fn flow_tool_title(name: str, arguments: str) -> str {
+    let parsed: Option<std.json.Value> = try {
+        .Some(std.json.Value.parse(arguments.clone())?)
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+    let .Some(value) = parsed else {
+        return name.clone()
+    }
+    let path = rainbowblood.flow_json_arg(value.clone(), "path")
+    let path = if path.is_empty() { rainbowblood.flow_json_arg(value.clone(), "file") } else { path }
+    if name == "bash" {
+        return "Run shell command"
+    }
+    if name == "edit" {
+        return if path.is_empty() { "Edit file" } else { "Edit ${path}" }
+    }
+    if name == "write" {
+        return if path.is_empty() { "Write file" } else { "Write ${path}" }
+    }
+    if name == "read" {
+        return if path.is_empty() { "Read file" } else { "Read ${path}" }
+    }
+    if name == "glob" {
+        return "Find files"
+    }
+    if name == "grep" || name == "search" {
+        return "Search files"
+    }
+    if name == "ask" {
+        return "Ask user"
+    }
+    if name == "task" {
+        return "Run subagent"
+    }
+    if name == "todo" {
+        return "Update todo list"
+    }
+    name.clone()
+}
+
+priv fn flow_push_preview(mut lines: Vec<str>, raw: str, prefix: str, limit: u64) {
+    if raw.is_empty() {
+        return
+    }
+    let split = std.text.split(raw.clone(), "\n")
+    let i = 0u64
+    while i < split.len() && i < limit {
+        lines.push("${prefix}${split[i].clone()}")
+        i += 1u64
+    }
+    if split.len() > limit {
+        lines.push("${prefix}… ${split.len() - limit} more lines")
+    }
+}
+
+
+
+test "flow boxes expand to full width with title output and footer" {
+    let encoded = encode_flow_box("tool", "Run shell command", ["$ echo hi"], true, "hi\nsecond", "", 42u64)
+    let input: Vec<RawRow> = [
+        RawRow { row_id: 1u64, text: "before" },
+        RawRow { row_id: 2u64, text: "\u{1e}BPFLOW|open|tool|Run shell command" },
+        RawRow { row_id: 2u64, text: "\u{1e}BPFLOW|body|$ echo hi" },
+        RawRow { row_id: 2u64, text: "\u{1e}BPFLOW|out|hi" },
+        RawRow { row_id: 2u64, text: "\u{1e}BPFLOW|out|second" },
+        RawRow { row_id: 2u64, text: "\u{1e}BPFLOW|foot|1|42" },
+        RawRow { row_id: 3u64, text: "after" },
+    ]
+    let _ = encoded
+    let expanded = expand_flow_boxes(input, 40u64)
+    assert expanded[0].text == "before"
+    assert expanded[expanded.len() - 1u64].text == "after"
+    assert expanded[1].text.starts_with("╭─── Run shell command ")
+    assert expanded[1].text.ends_with("╮")
+    assert flow_cells(expanded[1].text) == 40u64
+    let joined: str = std.text.join(expanded.map(|r: RawRow| -> str { r.text.clone() }), "\n")
+    assert joined.contains("Output")
+    assert joined.contains("✓ done")
+    assert joined.contains("42ms")
+    // Every generated box line has a distinct stable row id and shares no id
+    // with the surrounding raw rows or another box line.
+    let i = 2u64
+    while i + 1u64 < expanded.len() {
+        let j = i + 1u64
+        while j < expanded.len() - 1u64 {
+            assert expanded[i].row_id != expanded[j].row_id
+            j += 1u64
+        }
+        assert expanded[i].row_id != expanded[0u64].row_id
+        assert expanded[i].row_id != expanded[expanded.len() - 1u64].row_id
+        i += 1u64
+    }
+    assert flow_generated_row_id(2u64, 0u64) != flow_generated_row_id(2u64, 1u64)
+}
+
+test "edit flow boxes use distinct double border and preserve long output" {
+    let input: Vec<RawRow> = [
+        RawRow { row_id: 7u64, text: "\u{1e}BPFLOW|open|edit|Edit src/a.blood" },
+        RawRow { row_id: 7u64, text: "\u{1e}BPFLOW|body|src/a.blood" },
+        RawRow { row_id: 7u64, text: "\u{1e}BPFLOW|out|ok" },
+        RawRow { row_id: 7u64, text: "\u{1e}BPFLOW|foot|0|1500" },
+    ]
+    let expanded = expand_flow_boxes(input, 36u64)
+    assert expanded[0u64].text.starts_with("╔═══ Edit src/a.blood ")
+    assert expanded[0u64].text.ends_with("╗")
+    assert expanded[1u64].text.starts_with("║ ") && expanded[1u64].text.ends_with(" ║")
+    assert expanded[expanded.len() - 1u64].text.starts_with("╚═══ edit · ✘ failed")
+    assert flow_cells(expanded[expanded.len() - 1u64].text) == 36u64
+    assert flow_kind_is_edit("edit") && !flow_kind_is_edit("tool")
+}
+
+test "flow input lines bound multiline command previews" {
+    let lines = rainbowblood.flow_input_lines("a\nb\nc\nd\ne")
+    assert lines.len() == 5u64
+    assert lines[0] == "$ a" && lines[1] == "  b" && lines[4] == "  … 1 more lines"
+}

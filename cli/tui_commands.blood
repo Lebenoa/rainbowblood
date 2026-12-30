@@ -1,0 +1,308 @@
+namespace cli
+
+// Pure slash-command registry, parser, and completion scoring for the
+// interactive TUI. Command handlers stay in the TUI/runtime layer; this
+// module only defines the user-facing vocabulary and deterministic parsing.
+
+@derive(Copy, std.Eq, std.Show)
+pub enum SlashAction {
+    Help,
+    Model,
+    Provider,
+    Settings,
+    Sessions,
+    NewSession,
+    ClearContext,
+    Compact,
+    Status,
+    Usage,
+    Stats,
+    Tools,
+    Skills,
+    Agents,
+    Roles,
+    Profile,
+    Profiles,
+    Prompt,
+    Advisor,
+    Thinking,
+    Effort,
+    Tasks,
+    Retry,
+    Commit,
+    Plan,
+    Goal,
+    Mode,
+    Sidebar,
+    Mcp,
+    Export,
+    Quit,
+}
+
+pub struct SlashCommand {
+    pub name: str
+    pub aliases: Vec<str>
+    pub args: str
+    pub description: str
+    pub category: str
+    pub action: SlashAction
+}
+
+pub struct ParsedSlash {
+    pub name: str
+    pub raw_name: str
+    pub args: str
+}
+
+pub fn slash_commands() -> Vec<SlashCommand> {
+    let out: Vec<SlashCommand> = []
+    out.push(SlashCommand { name: "help", aliases: ["?"], args: "[command]", description: "List commands and usage", category: "general", action: SlashAction.Help })
+    out.push(SlashCommand { name: "model", aliases: ["models", "switch"], args: "[model|next|prev|refresh]", description: "Pick, switch, or refresh models", category: "model", action: SlashAction.Model })
+    out.push(SlashCommand { name: "provider", aliases: ["providers"], args: "[id|ollama|llamacpp|lmstudio|vllm|discover|refresh]", description: "Pick or refresh providers", category: "model", action: SlashAction.Provider })
+    out.push(SlashCommand { name: "settings", aliases: ["config"], args: "", description: "Open the settings menu (type or / to search)", category: "config", action: SlashAction.Settings })
+    out.push(SlashCommand { name: "sessions", aliases: ["resume", "session"], args: "[new|list|info|rename TITLE|fork [DEST]|delete confirm]", description: "Browse, resume, rename, fork or delete sessions", category: "session", action: SlashAction.Sessions })
+    out.push(SlashCommand { name: "new", aliases: [], args: "", description: "Start a fresh session", category: "session", action: SlashAction.NewSession })
+    out.push(SlashCommand { name: "clear", aliases: [], args: "", description: "Clear the context in the current session", category: "session", action: SlashAction.ClearContext })
+    out.push(SlashCommand { name: "compact", aliases: [], args: "[focus]", description: "Compact the conversation context now", category: "context", action: SlashAction.Compact })
+    out.push(SlashCommand { name: "status", aliases: [], args: "", description: "Show model, provider, context, cache and session", category: "general", action: SlashAction.Status })
+    out.push(SlashCommand { name: "usage", aliases: ["cost"], args: "", description: "Show session token usage and estimated cost", category: "general", action: SlashAction.Usage })
+    out.push(SlashCommand { name: "stats", aliases: [], args: "", description: "Show lifetime and session token stats in an overlay (Esc closes, R resets)", category: "general", action: SlashAction.Stats })
+    out.push(SlashCommand { name: "tools", aliases: [], args: "", description: "List tools visible to the model", category: "tools", action: SlashAction.Tools })
+    out.push(SlashCommand { name: "skills", aliases: [], args: "", description: "List discovered skills", category: "tools", action: SlashAction.Skills })
+    out.push(SlashCommand { name: "agents", aliases: ["agent-profiles"], args: "", description: "Show task/subagent profiles and model routing", category: "agents", action: SlashAction.Agents })
+    out.push(SlashCommand { name: "roles", aliases: ["role"], args: "", description: "Show effective model-role and task-profile routing", category: "agents", action: SlashAction.Roles })
+    out.push(SlashCommand { name: "profile", aliases: [], args: "[NAME [MODEL]]", description: "Pick the default task profile, or assign a model to a task profile", category: "agents", action: SlashAction.Profile })
+    out.push(SlashCommand { name: "profiles", aliases: [], args: "[list|use NAME|show NAME|new NAME [EXTENDS]|delete NAME]", description: "Manage and switch first-class user configuration profiles", category: "config", action: SlashAction.Profiles })
+    out.push(SlashCommand { name: "prompt", aliases: [], args: "[sections]", description: "Show assembled system-prompt section sizes or full prompt", category: "config", action: SlashAction.Prompt })
+    out.push(SlashCommand { name: "advisor", aliases: [], args: "[on|off|status]", description: "Control the advisor review hook", category: "config", action: SlashAction.Advisor })
+    out.push(SlashCommand { name: "thinking", aliases: ["thoughts"], args: "[on|off|status]", description: "Reasoning display: full text or minimal indicator", category: "display", action: SlashAction.Thinking })
+    out.push(SlashCommand { name: "sidebar", aliases: ["sessions-sidebar"], args: "[on|off|toggle|status]", description: "Toggle the left session list and switch sessions from it (Ctrl+B)", category: "session", action: SlashAction.Sidebar })
+    out.push(SlashCommand { name: "effort", aliases: ["reasoning", "reason"], args: "[level|status]", description: "Pick or set model reasoning effort (off/minimal/low/medium/high/xhigh/max)", category: "model", action: SlashAction.Effort })
+    out.push(SlashCommand { name: "tasks", aliases: ["subagents", "bg"], args: "[cancel ID]", description: "Inspect subagent sessions; cancel ID stops a running task", category: "agents", action: SlashAction.Tasks })
+    out.push(SlashCommand { name: "retry", aliases: [], args: "", description: "Retry the last failed turn", category: "session", action: SlashAction.Retry })
+    out.push(SlashCommand { name: "commit", aliases: ["ci"], args: "[message]", description: "Inspect changes and ask the model to commit them", category: "session", action: SlashAction.Commit })
+    out.push(SlashCommand { name: "plan", aliases: [], args: "[on|off|TASK]", description: "Toggle read-only plan mode, or enable it and plan a task", category: "session", action: SlashAction.Plan })
+    out.push(SlashCommand { name: "goal", aliases: [], args: "[objective|set OBJECTIVE|show|pause|resume|drop|budget N|off]", description: "Persistent autonomous objective for this session", category: "session", action: SlashAction.Goal })
+    out.push(SlashCommand { name: "mode", aliases: [], args: "[plan|act|status]", description: "Switch session mode: read-only plan or act", category: "session", action: SlashAction.Mode })
+    out.push(SlashCommand { name: "mcp", aliases: [], args: "", description: "Show configured MCP stdio servers", category: "tools", action: SlashAction.Mcp })
+    out.push(SlashCommand { name: "export", aliases: [], args: "[PATH]", description: "Export the current session to Markdown", category: "session", action: SlashAction.Export })
+    out.push(SlashCommand { name: "quit", aliases: ["q", "exit"], args: "", description: "Exit the harness", category: "general", action: SlashAction.Quit })
+    out
+}
+
+pub fn normalize_slash_name(name: str) -> str {
+    let trimmed = trim_leading_ws(name)
+    let lower = std.text.ascii_lower_str(trimmed)
+    if lower.starts_with("/") {
+        return lower[1u64..lower.len()].clone()
+    }
+    lower
+}
+
+priv fn trim_leading_ws(text: str) -> str {
+    let i = 0u64
+    while i < text.len() {
+        let b = text.byte(i)
+        if b != 32u8 && b != 9u8 && b != 10u8 && b != 13u8 {
+            break()
+        }
+        i = i + 1u64
+    }
+    text[i..text.len()].clone()
+}
+
+pub fn find_slash_command(name: str) -> Option<SlashCommand> {
+    let wanted = normalize_slash_name(name)
+    for command in slash_commands() {
+        if command.name == wanted {
+            return .Some(command.clone())
+        }
+        let i = 0u64
+        while i < command.aliases.len() {
+            if command.aliases[i] == wanted {
+                return .Some(command.clone())
+            }
+            i = i + 1u64
+        }
+    }
+    .None
+}
+
+/// Parse a leading slash token. `/model:opus` and `/model opus` both yield
+/// name `model`, args `opus`; `/` alone is not a command.
+pub fn parse_slash(text: str) -> Option<ParsedSlash> {
+    let trimmed = trim_leading_ws(text)
+    if !trimmed.starts_with("/") || trimmed.len() < 2u64 {
+        return .None
+    }
+    let body = trimmed[1u64..trimmed.len()].clone()
+    let name_end = match first_slash_separator(body.clone()) {
+        .Some(pos) => pos,
+        .None => body.len(),
+    }
+    if name_end == 0u64 {
+        return .None
+    }
+    let raw_name = body[0u64..name_end].clone()
+    let rest = if name_end < body.len() {
+        let after = name_end + 1u64
+        trim_leading_ws(body[after..body.len()].clone())
+    } else {
+        ""
+    }
+    return .Some(ParsedSlash {
+        name: normalize_slash_name(raw_name.clone()),
+        raw_name,
+        args: rest,
+    })
+}
+
+priv fn first_slash_separator(text: str) -> Option<u64> {
+    let i = 0u64
+    while i < text.len() {
+        let byte = text.byte(i)
+        if byte == 32u8 || byte == 9u8 || byte == 10u8 || byte == 58u8 {
+            return .Some(i)
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+/// Prefix matches first, then word/alias substring matches; stable command order.
+pub fn slash_completions(query: str) -> Vec<SlashCommand> {
+    let wanted = normalize_slash_name(query)
+    let out: Vec<SlashCommand> = []
+    let all = slash_commands()
+    if wanted.is_empty() {
+        for command in all {
+            out.push(command.clone())
+        }
+        return out
+    }
+    for command in all.clone() {
+        if command.name.starts_with(wanted.clone()) {
+            out.push(command.clone())
+        }
+    }
+    for command in all {
+        let duplicate = false
+        let j = 0u64
+        while j < out.len() {
+            if out[j].name == command.name {
+                duplicate = true
+                break()
+            }
+            j = j + 1u64
+        }
+        if duplicate {
+            continue()
+        }
+        let hit = std.text.contains(command.name.clone(), wanted.clone())
+        let i = 0u64
+        while !hit && i < command.aliases.len() {
+            if command.aliases[i].starts_with(wanted.clone()) || std.text.contains(command.aliases[i].clone(), wanted.clone()) {
+                hit = true
+            }
+            i = i + 1u64
+        }
+        if hit {
+            out.push(command.clone())
+        }
+    }
+    out
+}
+
+pub fn slash_command_usage(command: SlashCommand) -> str {
+    if command.args.is_empty() {
+        return "/${command.name}".clone()
+    }
+    "/${command.name} ${command.args}".clone()
+}
+
+pub fn slash_help_text() -> str {
+    let out: str = std.text.with_capacity(1024u64)
+    out.push("Slash commands (type / for suggestions; Enter submits)\n")
+    for command in slash_commands() {
+        out.push("  ${slash_command_usage(command.clone())}")
+        let i = 0u64
+        if command.aliases.len() > 0u64 {
+            out.push("  [/${std.text.join(command.aliases.clone(), ", /")}]")
+        }
+        out.push("  ${command.description}\n")
+        i = i + 1u64
+    }
+    out.push("\nKeys: Enter send · Shift+Enter newline · Ctrl+W/U/K kill ring · Ctrl+Y yank · Alt+Y yank-pop · Alt+Backspace kill word · Ctrl+P/N history · Ctrl+R search history · Ctrl+B session list · Tab completes file/folder paths and @mentions · PgUp/PgDn scroll · Drag copy · Esc clear/cancel · Ctrl+C cancel/quit\n")
+    out
+}
+
+test "slash parser handles named, colon, alias, and argument forms" {
+    let model = parse_slash("/model opus") ?? ParsedSlash { name: "", raw_name: "", args: "" }
+    assert model.name == "model"
+    assert model.args == "opus"
+    let colon = parse_slash("/model:local-model") ?? ParsedSlash { name: "", raw_name: "", args: "" }
+    assert colon.name == "model"
+    assert colon.args == "local-model"
+    let q = parse_slash("/q") ?? ParsedSlash { name: "", raw_name: "", args: "" }
+    assert q.name == "q"
+    assert parse_slash("hello /model x") is .None
+    assert parse_slash("/") is .None
+    let many_args = parse_slash("/model   two words") ?? ParsedSlash { name: "", raw_name: "", args: "" }
+    assert many_args.args == "two words"
+}
+
+test "slash lookup aliases and completions are deterministic" {
+    let models = match find_slash_command("/models") { .Some(value) => value.name, .None => "" }
+    assert models == "model"
+    let subagents = match find_slash_command("subagents") { .Some(value) => value.action, .None => SlashAction.Help }
+    assert subagents is SlashAction.Tasks
+    // /usage and its /cost alias report to the transcript; /stats opens the
+    // lifetime/session overlay.
+    let stats_action = match find_slash_command("/stats") { .Some(value) => value.action, .None => SlashAction.Help }
+    assert stats_action is SlashAction.Stats
+    let cost_action = match find_slash_command("cost") { .Some(value) => value.action, .None => SlashAction.Help }
+    assert cost_action is SlashAction.Usage
+    let usage_name = match find_slash_command("usage") { .Some(value) => value.name, .None => "" }
+    assert usage_name == "usage"
+    // /roles (alias /role) resolves to the routing inspector; /profile is the
+    // legacy task-profile surface; /profiles is first-class user profiles.
+    let roles_action = match find_slash_command("/role") { .Some(value) => value.action, .None => SlashAction.Help }
+    assert roles_action is SlashAction.Roles
+    let roles_name = match find_slash_command("roles") { .Some(value) => value.name, .None => "" }
+    assert roles_name == "roles"
+    let profile_action = match find_slash_command("profile") { .Some(value) => value.action, .None => SlashAction.Help }
+    assert profile_action is SlashAction.Profile
+    let profiles_action = match find_slash_command("/profiles") { .Some(value) => value.action, .None => SlashAction.Help }
+    assert profiles_action is SlashAction.Profiles
+    let agent_profiles_action = match find_slash_command("agent-profiles") { .Some(value) => value.action, .None => SlashAction.Help }
+    assert agent_profiles_action is SlashAction.Agents
+    assert find_slash_command("missing") is .None
+    let pro = slash_completions("/pro")
+    let pro_names: Vec<str> = []
+    for command in pro { pro_names.push(command.name.clone()) }
+    assert pro_names.contains("profile") && pro_names.contains("provider")
+    let all = slash_completions("/")
+    assert all.len() == slash_commands().len()
+    let m = slash_completions("/mo")
+    assert m.len() >= 1u64 && m[0u64].name == "model"
+    let s = slash_completions("sett")
+    assert s.len() >= 1u64 && s[0u64].name == "settings"
+    let help = slash_help_text()
+    assert help.contains("/compact")
+    assert help.contains("/usage")
+    assert help.contains("/stats")
+    assert help.contains("/roles")
+    assert help.contains("/profile")
+    assert help.contains("Shift+Enter newline")
+    assert help.contains("/effort")
+    let effort_cmd = match find_slash_command("/reasoning") { .Some(value) => value.action, .None => SlashAction.Help }
+    assert effort_cmd is SlashAction.Effort
+    let effort_name = match find_slash_command("effort") { .Some(value) => value.name, .None => "" }
+    assert effort_name == "effort"
+    let sidebar_action = match find_slash_command("/sessions-sidebar") { .Some(value) => value.action, .None => SlashAction.Help }
+    assert sidebar_action is SlashAction.Sidebar
+    assert help.contains("/sidebar")
+    let goal_action = match find_slash_command("/goal") { .Some(value) => value.action, .None => SlashAction.Help }
+    assert goal_action is SlashAction.Goal
+    assert help.contains("/goal")
+}

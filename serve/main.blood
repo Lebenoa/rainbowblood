@@ -1,0 +1,452 @@
+namespace serve
+
+// ─────────────────────────────────────────────────────────────────────────────
+// serve: HTTP+SSE bridge over the in-process engine (port 23951 default).
+// Endpoints /api/health /api/prompt /api/cancel /api/sessions /api/state
+// and the SSE stream /api/events.
+// ─────────────────────────────────────────────────────────────────────────────
+
+/// Request body for POST /api/prompt.
+@derive(std.Json)
+pub struct PromptBody {
+    pub text: str
+}
+
+/// Uniform quick acknowledgment.
+@derive(std.Json)
+pub struct AckBody {
+    pub queued: bool
+}
+
+/// GET /api/health reply.
+@derive(std.Json)
+pub struct HealthBody {
+    pub ok: bool
+    pub version: str
+}
+
+/// Serialized engine state (written to the serve state file on changes).
+@derive(std.Json)
+pub struct StateBody {
+    pub path: str = ""
+    pub title: str = ""
+    pub running: bool = false
+    pub turns: u64 = 0u64
+    pub last_error: str = ""
+}
+
+/// One row of the session list.
+@derive(std.Json)
+pub struct SessionRowBody {
+    pub id: str
+    pub title: str
+    pub timestamp: str
+    pub cwd: str
+}
+
+@derive(std.Json)
+struct SessionReqBody {
+    pub path: str
+}
+
+// Event payload structs (Event itself is not std.Json).
+
+@derive(std.Json)
+pub struct DeltaBody { pub delta: str }
+
+@derive(std.Json)
+pub struct MessageBody { pub message: str }
+
+@derive(std.Json)
+pub struct UsageWrap { pub usage: rainbowblood.StreamUsage, pub model: str }
+
+@derive(std.Json)
+pub struct CallIdBody { pub call_id: str, pub name: str }
+
+@derive(std.Json)
+pub struct CallEndBody { pub call_id: str, pub name: str, pub ok: bool, pub duration_ms: u64 }
+
+@derive(std.Json)
+pub struct TurnStartedBody { pub model: str, pub provider: str }
+
+@derive(std.Json)
+pub struct SessionChangedBody { pub path: str, pub title: str, pub resumed: bool }
+
+@derive(std.Json)
+pub struct RosterBody { pub group: str, pub models: Vec<rainbowblood.ModelProfile> }
+
+@derive(std.Json)
+pub struct InteractiveBody { pub id: str, pub kind: str, pub prompt: str, pub options: Vec<str> }
+
+@derive(std.Json)
+pub struct ConfigBody { pub config: rainbowblood.Config }
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Event → SSE frame + state bookkeeping.
+// ─────────────────────────────────────────────────────────────────────────────
+
+priv fn serve_event_handle(move event: rainbowblood.Event, mut state: StateBody) -> (str, str, bool) {
+    match event {
+        .Text { delta } => ("text", std.json.encode(DeltaBody { delta }), false),
+        .Reasoning { delta } => ("reasoning", std.json.encode(DeltaBody { delta }), false),
+        .Usage { usage, model } => ("usage", std.json.encode(UsageWrap { usage, model }), false),
+        .ToolCall { call } => ("tool_call", std.json.encode(call), false),
+        .ToolResult { result } => ("tool_result", std.json.encode(result), false),
+        .ToolCallStarted { call_id, name } => ("tool_call_started", std.json.encode(CallIdBody { call_id, name }), false),
+        .ToolCallEnded { call_id, name, ok, duration_ms } => ("tool_call_ended", std.json.encode(CallEndBody { call_id, name, ok, duration_ms }), false),
+        .Status { text } => ("status", std.json.encode(MessageBody { message: text }), false),
+        .Error { message } => {
+            state.last_error = message.clone()
+            ("error", std.json.encode(MessageBody { message }), true)
+        },
+        .Done => {
+            state.running = false
+            state.turns = state.turns + 1u64
+            ("done", "{}", true)
+        },
+        .TurnStarted { model, provider } => {
+            state.running = true
+            ("turn_started", std.json.encode(TurnStartedBody { model, provider }), true)
+        },
+        .TurnCancelled => {
+            state.running = false
+            ("turn_cancelled", "{}", true)
+        },
+        .TranscriptReset { text } => ("transcript_reset", std.json.encode(DeltaBody { delta: text }), false),
+        .SessionChanged { path, title, resumed } => {
+            state.path = path.clone()
+            state.title = title.clone()
+            ("session_changed", std.json.encode(SessionChangedBody { path, title, resumed }), true)
+        },
+        .SessionSwitchFailed { message } => ("session_switch_failed", std.json.encode(MessageBody { message }), false),
+        .ConfigUpdated { config } => ("config_updated", std.json.encode(ConfigBody { config }), false),
+        .ModelRoster { group, models } => ("model_roster", std.json.encode(RosterBody { group, models }), false),
+        .PromptInjected { text } => ("prompt_injected", std.json.encode(DeltaBody { delta: text }), false),
+        .PromptRejected { reason } => ("prompt_rejected", std.json.encode(MessageBody { message: reason }), false),
+        .Notice { text } => ("notice", std.json.encode(MessageBody { message: text }), false),
+        .Interactive { id, kind, prompt, options } => ("interactive", std.json.encode(InteractiveBody { id, kind, prompt, options }), false),
+    }
+}
+
+/// Consumes engine events: publishes SSE frames on topic "events" and
+/// persists state changes to state_path.
+priv fn serve_broadcast(events_ch: std.sync.Channel<rainbowblood.Event>, state_path: str) needs { http.SseHub, std.sys.Fs } {
+    let state = StateBody {}
+    loop {
+        let next: Option<rainbowblood.Event> = try { .Some(std.sync.Channel.recv(events_ch)?) } catch { std.sync.ChannelClosed {} => .None }
+        let .Some(event) = next else { break() }
+        let (name, data, changed) = serve_event_handle(event, mut state)
+        let _ = http.SseHub.publish("events", http.SseFrame { event: name, id: "", data })
+        if changed {
+            try { std.sys.Fs.write_atomic(state_path.clone(), std.json.encode(state))? } catch { std.sys.IoError { .. } => () }
+        }
+    }
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Exchange layer
+// ─────────────────────────────────────────────────────────────────────────────
+
+pub layer Bridge(command_sink: std.sync.Sink<rainbowblood.EngineCommand>, state_path: str, static_root: str): http.Exchange needs { std.sys.Fs, std.sys.Env, http.SseHub } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(http.Method.Get, "/api/health", 1u32)?
+        b.add(http.Method.Post, "/api/prompt", 2u32)?
+        b.add(http.Method.Post, "/api/cancel", 3u32)?
+        b.add(http.Method.Get, "/api/sessions", 4u32)?
+        b.add(http.Method.Get, "/api/state", 5u32)?
+        b.add_stream(http.Method.Get, "/api/events", 6u32)?
+        b.add(http.Method.Get, "/", 7u32)?
+        b.add(http.Method.Get, "/ui.wgsl", 8u32)?
+        b.add(http.Method.Get, "/surface.wasm", 9u32)?
+        b.add(http.Method.Post, "/api/session", 10u32)?
+        b.add(http.Method.Get, "/js/abi.js", 11u32)?
+        b.add(http.Method.Get, "/js/trap.js", 12u32)?
+        b.add(http.Method.Get, "/js/host.js", 13u32)?
+        b.add(http.Method.Get, "/js/window.js", 14u32)?
+        b.add(http.Method.Get, "/js/render.js", 15u32)?
+        b.add(http.Method.Get, "/js/editor.js", 16u32)?
+        b.add(http.Method.Get, "/js/chat.js", 17u32)?
+        b.add(http.Method.Get, "/js/ui.wgsl", 18u32)?
+    }
+
+    fn handle(meta: http.RequestMeta, mut req: http.Request, body: http.CompletedBody) -> http.Outcome {
+        match req.route_id {
+            1u32 => http.Outcome.Reply(http.Response.json(200u16, HealthBody { ok: true, version: rainbowblood.RAINBOWBLOOD_VERSION })),
+            2u32 => {
+                let raw: str = std.text.from_utf8_slice(req.body_bytes()) ?? "" 
+                let parsed: Option<PromptBody> = try { .Some(std.json.decode<PromptBody>(raw)?) } catch { std.json.Bad { .. } => .None }
+                let text: str = match parsed {
+                    .Some(p) => p.text,
+                    .None => "",
+                }
+                if text.is_empty() {
+                    http.Outcome.Reply(http.Response.json(400u16, AckBody { queued: false }))
+                } else {
+                    let _ = command_sink.try_send(rainbowblood.EngineCommand.Prompt { text })
+                    http.Outcome.Reply(http.Response.json(200u16, AckBody { queued: true }))
+                }
+            },
+            3u32 => {
+                let _ = command_sink.try_send(rainbowblood.EngineCommand.Cancel)
+                http.Outcome.Reply(http.Response.json(200u16, AckBody { queued: true }))
+            },
+            4u32 => {
+                let rows = try { rainbowblood.list_sessions(rainbowblood.rainbowblood_sessions_root())? } catch { std.sys.IoError { .. } => Vec.new() }
+                let out: Vec<SessionRowBody> = Vec.new()
+                for row in rows {
+                    out.push(SessionRowBody { id: row.id.clone(), title: row.display_title.clone(), timestamp: row.timestamp.clone(), cwd: row.cwd.clone() })
+                }
+                http.Outcome.Reply(http.Response.json(200u16, out))
+            },
+            5u32 => {
+                let text = try { std.sys.Fs.read_text(state_path.clone())? } catch { std.sys.IoError { .. } => "{}", std.Malformed { .. } => "{}" }
+                http.Outcome.Reply(http.Response.text(200u16, text))
+            },
+            6u32 => {
+                let _ = http.SseHub.subscribe(meta.conn_id, "events")
+                http.Outcome.Sse { head: http.ResponseHead.sse(), flight: http.FlightId.new(meta.request_id) }
+            },
+            10u32 => {
+                let raw: str = std.text.from_utf8_slice(req.body_bytes()) ?? "" 
+                let parsed: Option<SessionReqBody> = try { .Some(std.json.decode<SessionReqBody>(raw)?) } catch { std.json.Bad { .. } => .None }
+                let path: str = match parsed {
+                    .Some(p) => p.path,
+                    .None => "",
+                }
+                if path.is_empty() {
+                    http.Outcome.Reply(http.Response.json(400u16, AckBody { queued: false }))
+                } else {
+                    let _ = command_sink.try_send(rainbowblood.EngineCommand.ResumeSession { path })
+                    http.Outcome.Reply(http.Response.json(200u16, AckBody { queued: true }))
+                }
+            },
+            7u32 => serve_static(static_root, "index.html", "text/html"),
+            8u32 => serve_static(static_root, "ui.wgsl", "text/plain"),
+            9u32 => serve_static(static_root, "surface.wasm", "application/wasm"),
+            11u32 => serve_static(static_root, "js/abi.js", "text/javascript"),
+            12u32 => serve_static(static_root, "js/trap.js", "text/javascript"),
+            13u32 => serve_static(static_root, "js/host.js", "text/javascript"),
+            14u32 => serve_static(static_root, "js/window.js", "text/javascript"),
+            15u32 => serve_static(static_root, "js/render.js", "text/javascript"),
+            16u32 => serve_static(static_root, "js/editor.js", "text/javascript"),
+            17u32 => serve_static(static_root, "js/chat.js", "text/javascript"),
+            18u32 => serve_static(static_root, "js/ui.wgsl", "text/plain"),
+            _ => http.Outcome.Reply(http.Response.status(404u16)),
+        }
+    }
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Runner
+// ─────────────────────────────────────────────────────────────────────────────
+
+priv fn serve_state_path() -> str needs { std.sys.Env } {
+    match std.sys.Env.var("RAINBOWBLOOD_SERVE_STATE") {
+        .Some(path) => path,
+        .None => "${rainbowblood.rainbowblood_home_dir()}/serve-state.json",
+    }
+}
+
+priv fn serve_static(root: str, rel: str, ctype: str) -> http.Outcome needs { std.sys.Fs } {
+    let raw = try { std.sys.Fs.read("${root}/${rel}")? } catch { std.sys.IoError { .. } => { return http.Outcome.Reply(http.Response.status(404u16)) } }
+    http.Outcome.Reply(http.Response { status: 200u16, content_type: ctype.clone(), headers: "Cache-Control: no-store\r\n", body: http.Body.Bytes(raw) })
+}
+
+priv fn serve_static_root() -> str needs { std.sys.Env } {
+    let base = match std.sys.Env.var("RAINBOWBLOOD_SERVE_STATIC") {
+        .Some(path) => path,
+        .None => "web/static",
+    }
+    if base.len() > 0u64 && base.byte(0u64) == '/' {
+        base
+    } else {
+        match std.sys.Env.var("PWD") {
+            .Some(pwd) => {
+                if pwd.len() > 0u64 && pwd.byte(pwd.len() - 1u64) == '/' { "${pwd}${base}" } else { "${pwd}/${base}" }
+            },
+            .None => base,
+        }
+    }
+}
+
+priv fn serve_config_path() -> str needs { std.sys.Env } {
+    match std.sys.Env.var("HARNESS_CONFIG_PATH") {
+        .Some(path) => path,
+        .None => rainbowblood.rainbowblood_config_path(),
+    }
+}
+
+priv fn serve_port(args: Vec<str>) -> u16 {
+    let waiting = false
+    for a in args {
+        if waiting {
+            let parsed: u64 = try { std.text.parse_u64(a)? } catch { std.Overflow { .. } => 0u64, std.Malformed { .. } => 0u64 }
+            if parsed > 0u64 && parsed <= 65535u64 {
+                return parsed.to_u16()
+            }
+        }
+        if a == "--port" {
+            waiting = true
+        }
+    }
+    23951u16
+}
+
+/// Runs the engine in-process and serves the HTTP+SSE API on `port`.
+priv fn run_serve(port: u16, config_path: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.tasks.Tasks, std.sys.Clock, http.Client, http.SseHub, http.WorkerLane, http.PipeLane, http.Ticker, std.sys.Stdio } {
+    let state_path = serve_state_path()
+    let static_root = serve_static_root()
+    try { rainbowblood.rainbowblood_ensure_parent_dir(state_path.clone())? } catch { std.sys.IoError { .. } => () }
+    let command_ch = std.sync.Channel.unbounded<rainbowblood.EngineCommand>()
+    let command_sink = command_ch.sink()
+    let events_ch = std.sync.Channel.unbounded<rainbowblood.Event>()
+    let event_sink = events_ch.sink()
+    let cancel_flag = std.sync.Atomic.new<u64>(0)
+    let env = std.sys.Env.snapshot()
+
+    let _ = scope {
+        let code = fork {
+            let task_patch: std.sys.EnvPatch = try { std.sys.EnvPatch.new().set("HARNESS_CONFIG_PATH", config_path.clone())? } catch { std.Malformed { .. } => std.sys.EnvPatch.new() }
+            let _ = provide { std.sys.Env.Fixed(env.clone()) } {
+                let _ = provide { std.sys.Env.Overlay(task_patch) } {
+                    let report = rainbowblood.run_engine_session_loop(command_ch, event_sink, cancel_flag)
+                }
+            }
+            true
+        }
+        let broadcaster = fork {
+            serve_broadcast(events_ch, state_path)
+        }
+        let _ = command_sink.try_send(rainbowblood.EngineCommand.SessionStart { config_path: config_path.clone(), prompt: "", model_override: .None, provider_override: .None, overrides: rainbowblood.LaunchOverrides.empty() })
+        let _ = try {
+            provide { Bridge(command_sink, state_path, static_root), http.Ticker.None } {
+                http.serve_exchange(port, http.ServeOptions {})?
+            }
+        } catch { e => () }
+        let _ = command_sink.try_send(rainbowblood.EngineCommand.Stop)
+        std.tasks.Task.join(code)
+        std.tasks.Task.join(broadcaster)
+        std.sync.Channel.close(command_ch)
+        std.sync.Channel.close(events_ch)
+        std.sync.Sink.release(move command_sink)
+        std.sync.Sink.release(move event_sink)
+        std.sync.Channel.release(move command_ch)
+        std.sync.Channel.release(move events_ch)
+    }
+    std.sys.Stdio.eprintln("rainbowblood serve: stopped")
+    0u8
+}
+
+pub fn main() -> u8 needs { std.sys.Env } {
+    let args = std.os.args()
+    let port = serve_port(args)
+    let config_path = serve_config_path()
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup } {
+        try { provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, http.SseHub.Memory(http.SseHubConfig { max_pending_per_conn: 256u64 }), http.WorkerLane.None, http.PipeLane.None, http.Ticker.None } {
+            provide { tls.Unaudited } {
+                provide { http.Client.Reactor(http.ClientReactorConfig.default()) } {
+                    std.sys.Stdio.eprintln("rainbowblood serve: http://127.0.0.1:${port} (config ${config_path})")
+                    run_serve(port, config_path)
+                }
+            }
+        } } catch { std.sys.IoError { .. } => 1u8 }
+    }
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Tests
+// ─────────────────────────────────────────────────────────────────────────────
+
+test "serve event frames serialize all kinds and track state" {
+    let s0 = StateBody {}
+    let (n1, d1, c1) = serve_event_handle(rainbowblood.Event.Text { delta: "hi" }, mut s0)
+    assert n1 == "text"
+    assert d1.contains("hi")
+    assert !c1
+
+    let (n2, d2, c2) = serve_event_handle(rainbowblood.Event.SessionChanged { path: "/p", title: "T", resumed: false }, mut s0)
+    assert n2 == "session_changed"
+    assert d2.contains("/p")
+    assert s0.path == "/p"
+    assert s0.title == "T"
+    assert c2
+
+    let (n3, _, c3) = serve_event_handle(rainbowblood.Event.TurnStarted { model: "m", provider: "p" }, mut s0)
+    assert n3 == "turn_started"
+    assert s0.running
+    assert c3
+
+    let (n4, _, c4) = serve_event_handle(rainbowblood.Event.Done, mut s0)
+    assert n4 == "done"
+    assert s0.running == false
+    assert s0.turns == 1u64
+    assert c4
+
+    let (n5, _, c5) = serve_event_handle(rainbowblood.Event.Error { message: "boom" }, mut s0)
+    assert n5 == "error"
+    assert s0.last_error == "boom"
+    assert c5
+
+    let (n6, _, c6) = serve_event_handle(rainbowblood.Event.TurnCancelled, mut s0)
+    assert n6 == "turn_cancelled"
+    assert s0.running == false
+    assert c6
+
+    let s1 = StateBody {}
+    let (n7, d7, _) = serve_event_handle(rainbowblood.Event.ToolCall { call: rainbowblood.ToolCall { id: "1", name: "bash", arguments: "{}" } }, mut s1)
+    assert n7 == "tool_call"
+    assert d7.contains("bash")
+
+    let s2 = StateBody {}
+    let (n8, _, _) = serve_event_handle(rainbowblood.Event.TranscriptReset { text: "tr" }, mut s2)
+    assert n8 == "transcript_reset"
+
+    let s3 = StateBody {}
+    let (n9, _, _) = serve_event_handle(rainbowblood.Event.TurnStarted { model: "m", provider: "p" }, mut s3)
+    let (n10, _, _) = serve_event_handle(rainbowblood.Event.Interactive { id: "q1", kind: "ask", prompt: "which?", options: ["a"] }, mut s3)
+    assert n9 == "turn_started"
+    assert n10 == "interactive"
+
+    let s4 = StateBody {}
+    let (n11, _, _) = serve_event_handle(rainbowblood.Event.Notice { text: "note" }, mut s4)
+    assert n11 == "notice"
+}
+
+test "serve api routes respond via TestServer" {
+    let command_ch = std.sync.Channel.unbounded<rainbowblood.EngineCommand>()
+    let command_sink = command_ch.sink()
+    defer std.sync.Sink.release(move command_sink)
+    defer std.sync.Channel.release(move command_ch)
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        let state_path = "/tmp/rainbowblood-serve-test-state.json"
+        let _ = try { rainbowblood.rainbowblood_ensure_parent_dir(state_path.clone())? } catch { std.sys.IoError { .. } => () }
+        try { std.sys.Fs.write_atomic(state_path, std.json.encode(StateBody { path: "/p/1" }))? } catch { std.sys.IoError { .. } => () }
+        provide { Bridge(command_sink, state_path, "web/static"), http.SseHub.None } {
+            let srv: http.TestServer = http.TestServer.new()?
+
+            let health = srv.get("/api/health")
+            assert health.status == 200u16
+            assert (std.text.from_utf8_slice(health.body) ?? "").contains("0.2.0")
+
+            let ack = srv.post_json("/api/prompt", PromptBody { text: "hello" })
+            assert ack.status == 200u16
+            assert (std.text.from_utf8_slice(ack.body) ?? "").contains("true")
+
+            let empty = srv.post_json("/api/prompt", PromptBody { text: "" })
+            assert empty.status == 400u16
+
+            let canc = srv.post_json("/api/cancel", AckBody { queued: false })
+            assert canc.status == 200u16
+
+            let state = srv.get("/api/state")
+            assert state.status == 200u16
+            assert (std.text.from_utf8_slice(state.body) ?? "").contains("/p/1")
+
+            let ses = srv.get("/api/sessions")
+            assert ses.status == 200u16
+
+            let missing = srv.get("/api/events")
+            assert missing.status == 200u16
+        }
+    }
+}

@@ -1,0 +1,436 @@
+namespace rainbowblood
+
+/// The outcome of one in-process engine run, mirroring what a spawned
+/// child's exit would carry.
+pub struct SubagentEngineOutcome {
+    pub ok: bool,
+    pub output: str,
+    pub error: str,
+    pub code: u8,
+}
+
+/// Runs one subagent turn in this process. `child_config` must be the
+/// isolated config (cleared `session_path`, applied profile); `env` is the
+/// child env snapshot the spawned child would have received. The journal,
+/// when `journal_path` is set, receives every turn like a spawned child's.
+pub fn run_subagent_engine(
+    request: view SubagentRequest,
+    mut child_config: Config,
+    env: view std.sys.EnvMap,
+    journal_path: Option<str>,
+    output_path: view str,
+    cancel: std.tasks.CancelToken,
+) -> SubagentEngineOutcome needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Clock, http.Client } {
+    // Fresh child session identity: the spawned child generated one per
+    // run; the isolated config clears session_path, so do the same here.
+    if child_config.session_id.is_empty() {
+        child_config.session_id = "subagent-${std.sys.Process.pid()}-${std.sys.Clock.now()}"
+    }
+    // The child env the spawned process carried: depth pinned to 1 so no
+    // nested task can start. EnvMap.set is pure data (no Env service), so
+    // this map is what the Fixed layer serves to the loop below.
+    let child_env = try {
+        env.to_owned().set(HARNESS_SUBAGENT_DEPTH_ENV, "1")?
+    } catch {
+        std.Malformed { .. } => return failed_outcome("could not build the task child environment"),
+    }
+    // Run hooks exactly as the headless run does. SessionStart failing
+    // closed stops the child before any provider request.
+    // Hooks see the child env the caller built, mirroring the spawned child.
+    let hook_env = env
+    let session_hooks = hooks_session_start(hook_env)
+    if session_hooks.block is .Some(reason) {
+        return failed_outcome(reason)
+    }
+    let prompt = request.prompt.clone()
+    let prompt_hooks = hooks_user_prompt_submit(prompt, hook_env)
+    if prompt_hooks.block is .Some(reason) {
+        return failed_outcome(reason)
+    }
+    let conversation = Conversation.new("", child_config.max_turns)
+    let goal: Option<Goal> = if child_config.goal_enabled { goal_read(child_config.session_path.clone()) } else { .None }
+    conversation.goal_context = goal_context_for(goal)
+    let specs = try { default_tool_specs_for(child_config.clone())? } catch { std.json.Bad { .. } => return failed_outcome("could not build task tool specs") }
+    let run = child_config.run_config()
+    run.tool_specs_json = std.json.encode(specs)
+    // The child must see its task prompt as the opening user message, the
+    // same way the headless run appends it: with magic-keyword notices,
+    // plus the SessionStart and UserPromptSubmit hook context notices.
+    // Without this a task runs with an empty conversation and answers with
+    // whatever the model says to an empty prompt.
+    let magic_tools = magic_keyword_tools_from_specs(specs.view_of())
+    append_user_with_magic_notices(mut conversation, prompt.clone(), magic_tools)
+    hooks_append_context_notice(mut conversation, "SessionStart", session_hooks.notes)
+    hooks_append_context_notice(mut conversation, "UserPromptSubmit", prompt_hooks.notes)
+    // Journal wiring: the spawned child wrote its own journal via the
+    // persistent loop; the in-process run does the same with a fresh
+    // cursor so nothing from the parent leaks in.
+    let cursor = JournalCursor.new()
+    let journal_session = match journal_path {
+        .Some(path) => path,
+        .None => "",
+    }
+    let completed = try {
+        // The engine runs on a tool worker that carries no ambient Env, so
+        // it serves one from the child env map the caller built (with the
+        // depth pin folded in as plain data).
+        provide { std.sys.Env.Fixed(move child_env) } {
+            let api_key = runtime_api_key(child_config.clone())
+            run_agent_persistent_batch_compaction_advisor_observed_aligned(
+                mut conversation, run,
+                { (c: view Conversation, _: RunConfig) -> StreamBatch => stream_completion_batch(c, child_config, specs.view_of(), api_key) },
+                { (c: view Conversation) -> StreamBatch => stream_completion_batch(c, child_config, [], api_key) },
+                .None,
+                { (c: view Conversation) -> StreamBatch => stream_completion_batch(c, child_config, [], api_key) },
+                { (move _event: Event) -> std.Result<(), AgentError> => .Ok(()) },
+                journal_session,
+                child_config.compaction_loop_facts(),
+                { (move _entry: str) -> std.Result<(), AgentError> => .Ok(()) },
+                    { (req: view CompactionSummaryRequest) -> StreamBatch => stream_completion_batch(req.conversation, child_config, specs.view_of(), api_key) },
+                )?
+        }
+    } catch {
+        AgentError.Cancelled => {
+            return failed_outcome("cancelled")
+        },
+        AgentError.Provider { message } => {
+            return failed_outcome(message)
+        },
+    }
+    if !completed {
+        return failed_outcome("turn limit reached")
+    }
+    // Stop hooks run only after a cleanly completed final turn, matching
+    // the headless run.
+    let stop_hooks = hooks_stop("{\"turns\":${conversation.turns}}", hook_env)
+    if stop_hooks.block is .Some(reason) {
+        return failed_outcome(reason)
+    }
+    // Last assistant message = the answer, matching the headless output
+    // selection.
+    let output = last_assistant_text(conversation)
+    SubagentEngineOutcome { ok: true, output, error: "", code: 0u8 }
+}
+
+priv fn failed_outcome(move reason: str) -> SubagentEngineOutcome {
+    SubagentEngineOutcome { ok: false, output: "", error: reason, code: 1u8 }
+}
+
+/// The final assistant text, scanned backward like the headless run does.
+priv fn last_assistant_text(conversation: view Conversation) -> str {
+    let position = conversation.messages.len()
+    while position > 0u64 {
+        position = position - 1u64
+        if conversation.messages[position].role == "assistant" {
+            return conversation.messages[position].content.clone()
+        }
+    }
+    ""
+}
+
+/// One background task launch record: everything the supervisor needs to
+/// run the engine in-process and settle the tracker slot afterwards.
+@derive(std.Json)
+pub struct EngineLaunch {
+    pub id: str,
+    pub config_path: str,
+    pub prompt: str,
+    pub description: str,
+    pub output_schema: str,
+    pub model: str,
+    pub profile: str,
+    @std.Json(omit_empty: true) pub journal_path: Option<str> = .None,
+    pub output_path: str,
+    pub artifact_dir: str,
+    @std.Json(omit_empty: true) pub parent_session: Option<str> = .None,
+    @std.Json(omit_empty: true) pub parent_pid: Option<u64> = .None,
+    pub budget_ns: u64,
+}
+
+/// The launch directory is fixed (relative to the harness working
+/// directory) and session-independent, so one long-lived supervisor finds
+/// every background task even across /session switches.
+pub fn subagent_launch_dir() -> str {
+    ".subagent-launch"
+}
+
+/// <launch_dir>/<sanitized-id>.json: the launch record path for `id`.
+pub fn subagent_engine_launch_path(id: view str) -> str {
+    "${subagent_launch_dir()}/${subagent_output_file_name(id)}.json"
+}
+
+/// <launch_dir>/<sanitized-id>.cancel: the cancel marker path for `id`.
+pub fn subagent_engine_cancel_path(id: view str) -> str {
+    "${subagent_launch_dir()}/${subagent_output_file_name(id)}.cancel"
+}
+
+/// Writes a launch record; fails honestly when the record cannot be placed.
+pub fn write_engine_launch(launch: EngineLaunch) -> std.Result<str, str> needs { std.sys.Fs } {
+    let made = try { std.sys.Fs.make_dir_all(subagent_launch_dir())?; true } catch { std.sys.IoError { .. } => false }
+    if !made {
+        return .Err("could not create the task launch directory")
+    }
+    let path = subagent_engine_launch_path(launch.id)
+    try { std.sys.Fs.write_atomic(path, std.json.encode(launch))?; .Ok(path) } catch { std.sys.IoError { .. } => .Err("could not write the task launch file") }
+}
+
+/// Reads a launch record by its file name (the supervisor lists the launch
+/// directory and reads each .json entry).
+pub fn read_engine_launch(file_name: view str) -> std.Result<EngineLaunch, str> needs { std.sys.Fs } {
+    let path = "${subagent_launch_dir()}/${file_name}"
+    let bytes = try { std.sys.Fs.read_regular_bounded(path, SUBAGENT_TRACKER_MAX_BYTES)? } catch { std.sys.IoError { .. } => return .Err("unreadable") }
+    let text = try { bytes.to_str()? } catch { std.Malformed { .. } => return .Err("not utf8") }
+    let decoded: std.Result<EngineLaunch, str> = try {
+        std.Result.Ok(std.json.decode<EngineLaunch>(text)?)
+    } catch {
+        std.json.Bad { .. } => std.Result.Err { error: "not json" },
+    }
+    match decoded {
+        std.Result.Ok(value) => std.Result.Ok { value },
+        std.Result.Err(_) => std.Result.Err { error: "task launch file is not valid launch JSON" },
+    }
+}
+
+/// True while a launch record for `id` still exists.
+pub fn engine_launch_exists(id: view str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.exists(subagent_engine_launch_path(id))? } catch { std.sys.IoError { .. } => false }
+}
+
+/// Requests cancellation of a running in-process task by writing the cancel
+/// marker the engine watchdog polls. Returns false honestly when the marker
+/// cannot be written.
+pub fn request_engine_cancel(id: view str) -> bool needs { std.sys.Fs } {
+    let made = try { std.sys.Fs.make_dir_all(subagent_launch_dir())?; true } catch { std.sys.IoError { .. } => false }
+    if !made {
+        return false
+    }
+    let written = try { std.sys.Fs.write_atomic(subagent_engine_cancel_path(id), std.bytes.of_str("1"))?; true } catch { std.sys.IoError { .. } => false }
+    written
+}
+
+/// True when a cancel marker exists for `id`.
+pub fn engine_cancel_requested(id: view str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.exists(subagent_engine_cancel_path(id))? } catch { std.sys.IoError { .. } => false }
+}
+
+/// Quietly removes a launch record and its cancel marker, if present.
+pub fn remove_engine_launch(id: view str) needs { std.sys.Fs } {
+    let _ = try std.sys.Fs.remove(subagent_engine_launch_path(id))
+    let _ = try std.sys.Fs.remove(subagent_engine_cancel_path(id))
+}
+
+const SUBAGENT_ENGINE_WATCHDOG_MS: i64 = 100
+const SUBAGENT_SUPERVISOR_SLICE_MS: i64 = 200
+
+/// Runs the engine for one task under a cancel watchdog: the engine's scope
+/// is cancelled when the enclosing scope or `parent` fires, when `budget_ns` elapses (0 means
+/// unlimited), or when a cancel marker appears for `id` (background runs).
+/// Returns the engine outcome plus whether the budget fired, so callers can
+/// report a timeout distinctly from a cancel. The `engine` runner is
+/// injectable for tests.
+pub fn run_engine_with_watchdog(
+    request: view SubagentRequest,
+    child_config: view Config,
+    env: view std.sys.EnvMap,
+    journal_path: Option<str>,
+    output_path: str,
+    id: view str,
+    parent: std.tasks.CancelToken,
+    budget_ns: u64,
+    watch_cancel: bool,
+    engine: (view SubagentRequest, view Config, view std.sys.EnvMap, Option<str>, str, std.tasks.CancelToken) -> SubagentEngineOutcome from {},
+) -> (SubagentEngineOutcome, bool) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock } {
+    let done = std.sync.Atomic.new<u64>(0)
+    let timed_out = std.sync.Atomic.new<u64>(0)
+    let result = scope {
+        let token = std.tasks.scope_token()
+        let watchdog = fork {
+            let start = std.sys.Clock.now()
+            loop {
+                if done.load(.SeqCst) == 0u64 {
+                    if std.tasks.scope_cancelled() || parent.is_cancelled() {
+                        token.cancel()
+                        break()
+                    }
+                    if budget_ns != 0u64 && std.sys.Clock.now() - start >= budget_ns {
+                        timed_out.store(1u64, .SeqCst)
+                        token.cancel()
+                        break()
+                    }
+                    if watch_cancel && engine_cancel_requested(id) {
+                        token.cancel()
+                        break()
+                    }
+                    let slept = try { std.tasks.sleep(std.time.millis(SUBAGENT_ENGINE_WATCHDOG_MS))?; true } catch { std.tasks.Cancelled { .. } => false }
+                    if !slept {
+                        break()
+                    }
+                } else {
+                    break()
+                }
+            }
+        }
+        let outcome = engine(request, child_config, env, journal_path, output_path, token)
+        let _ = done.store(1u64, .SeqCst)
+        let _ = std.tasks.Task.join(move watchdog)
+        outcome
+    }
+    (result, timed_out.load(.SeqCst) != 0u64)
+}
+
+/// The session-long background-task supervisor: polls the launch directory,
+/// hands each new launch record to the worker over a channel, and exits when
+/// `stop` goes nonzero or the enclosing scope is cancelled — cancelling
+/// in-flight engines first so the worker drains quickly and the scope's join
+/// does not wait long.
+pub fn subagent_supervisor_run(stop: std.sync.Atomic<u64>, env: view std.sys.EnvMap) -> () needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Clock, http.Client } {
+    // The fork cannot reach the Env service (not shareable), so the callers
+    // snapshot arrives as plain data and is cloned per engine run.
+    let env_map = env.to_owned()
+    scope {
+    let queue = std.sync.Channel.unbounded<EngineLaunch>()
+    let sender = queue.sink()
+    let worker: std.tasks.Task<(), std.tasks.NoError> = fork {
+        loop {
+            let next: Option<EngineLaunch> = try {
+                .Some(queue.recv()?)
+            } catch {
+                std.sync.ChannelClosed {} => .None,
+            }
+            match next {
+                .None => break(),
+                .Some(launch) => subagent_supervisor_engine(launch, env_map.clone()),
+            }
+        }
+    }
+    let inflight: Vec<str> = []
+    loop {
+        if stop.load(.SeqCst) != 0u64 || std.tasks.scope_cancelled() {
+            break()
+        }
+        // Prune ids whose launch record is gone (settled or removed).
+        let next: Vec<str> = []
+        for id in inflight {
+            if engine_launch_exists(id) {
+                next.push(id.clone())
+            }
+        }
+        inflight = next
+        let entries: Option<Vec<std.sys.DirEntry>> = try {
+            .Some(std.sys.Fs.list(subagent_launch_dir())?)
+        } catch {
+            std.sys.IoError { .. } => .None,
+        }
+        match entries {
+            .None => {},
+            .Some(entries) => {
+                for entry in entries {
+                    if !(entry.kind is std.sys.FileKind.File) || !entry.name.ends_with(".json") {
+                        continue()
+                    }
+                    match read_engine_launch(entry.name) {
+                        std.Result.Ok(value) => {
+                            if !inflight.contains(value.id) {
+                                let launch = value.clone()
+                                inflight.push(value.id.clone())
+                                let _ = sender.send(launch)
+                            }
+                        },
+                        std.Result.Err(_) => {},
+                    }
+                }
+            },
+        }
+        let slept = try { std.tasks.sleep(std.time.millis(SUBAGENT_SUPERVISOR_SLICE_MS))?; true } catch { std.tasks.Cancelled { .. } => false }
+        if !slept {
+            break()
+        }
+    }
+    // Shutdown: cancel in-flight engines, then close the queue so the worker
+    // drains the remaining launches (each cancelling fast) and ends.
+    for id in inflight {
+        let _ = request_engine_cancel(id)
+    }
+    let _ = std.sync.Sink.close(sender)
+    std.sync.Sink.release(sender)
+    let _ = std.tasks.Task.join_ok(move worker)
+    std.sync.Channel.release(queue)
+    }
+}
+
+/// One engine fork: builds the child config, runs the engine under a
+/// watchdog, writes output and the completion marker, settles the tracker
+/// record, then cleans up the launch files.
+priv fn subagent_supervisor_engine(launch: EngineLaunch, env: view std.sys.EnvMap) -> () needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Clock, http.Client } {
+    let engine_id = launch.id.clone()
+    let engine_journal = launch.journal_path
+    let engine_output = launch.output_path.clone()
+    let engine_budget = launch.budget_ns
+    let request = SubagentRequest {
+        prompt: launch.prompt.clone(),
+        description: launch.description.clone(),
+        model: launch.model.clone(),
+        profile: launch.profile.clone(),
+        background: false,
+        output_schema: launch.output_schema.clone(),
+        isolated: false,
+    }
+    let child_config = match load_subagent_child_config(launch.config_path) {
+        std.Result.Ok(value) => value,
+        std.Result.Err(_) => {
+            remove_engine_launch(engine_id)
+            return ()
+        }
+    }
+    // Pin the resolved model the way a spawned child would get via HARNESS_MODEL.
+    child_config.model = launch.model.clone()
+    // The engine runs on the worker fork, which carries no Env service; the
+    // callers snapshot (with the depth pin folded in by run_subagent_engine).
+    let env_snapshot = env.to_owned()
+    let done = std.sync.Atomic.new<u64>(0)
+    let outcome = scope {
+        let token = std.tasks.scope_token()
+        let watchdog = fork {
+            let start = std.sys.Clock.now()
+            loop {
+                if done.load(.SeqCst) == 0u64 {
+                    if token.is_cancelled() {
+                        break()
+                    }
+                    if engine_budget != 0u64 && std.sys.Clock.now() - start >= engine_budget {
+                        token.cancel()
+                        break()
+                    }
+                    if engine_cancel_requested(engine_id) {
+                        token.cancel()
+                        break()
+                    }
+                    let slept = try { std.tasks.sleep(std.time.millis(SUBAGENT_ENGINE_WATCHDOG_MS))?; true } catch { std.tasks.Cancelled { .. } => false }
+                    if !slept {
+                        break()
+                    }
+                } else {
+                    break()
+                }
+            }
+        }
+        let result = run_subagent_engine(request, mut child_config, env_snapshot, engine_journal, engine_output, token)
+        let _ = done.store(1u64, .SeqCst)
+        let _ = std.tasks.Task.join(move watchdog)
+        result
+    }
+    let cancelled = engine_cancel_requested(engine_id)
+    if !cancelled {
+        if !engine_output.is_empty() {
+            let _ = try { std.sys.Fs.write_atomic(engine_output.clone(), outcome.output.clone())?; true } catch { std.sys.IoError { .. } => false }
+        }
+        let code = if outcome.ok { 0u8 } else { 1u8 }
+        let _ = try { record_subagent_completion(engine_output, 0u64, code)?; true } catch { std.sys.IoError { .. } => false }
+        settle_subagent_record(launch.artifact_dir, launch.id, outcome.ok)
+    } else {
+        // Cancelled before settling: mirror the kill path so the tracker entry
+        // and job registry do not keep a phantom running task behind.
+        let _ = drop_subagent_record(launch.artifact_dir, launch.id.clone())
+    }
+    remove_engine_launch(engine_id)
+}

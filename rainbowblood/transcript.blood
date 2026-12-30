@@ -1,0 +1,346 @@
+namespace rainbowblood
+
+
+/// Prefix of the thinking indicator row. The `  ∴ ` chrome inherits the
+/// thinking ink from the row style, so the row matches a full-mode
+/// reasoning block.
+pub const TUI_THINKING_PREFIX: str = "  ∴ Thinking..."
+
+pub fn conversation_display_title(conversation: Conversation) -> str {
+    for message in conversation.messages {
+        if message.role == "user" {
+            let text = clip_one_line(message.content.clone(), 80u64)
+            if !text.is_empty() {
+                return text
+            }
+        }
+    }
+    "Untitled session"
+}
+
+pub fn clip_one_line(move text: str, max_bytes: u64) -> str {
+    let cleaned = sanitize_text(move text)
+    let compact = std.text.replace(cleaned, "\n", " ")
+    let compact = std.text.replace(compact, "\r", " ")
+    let compact = std.text.replace(compact, "\t", " ")
+    let trimmed = compact.trim()
+    if trimmed.len() <= max_bytes {
+        return trimmed.clone()
+    }
+    let cut = std.text.floor_char_boundary(trimmed, max_bytes)
+    "${trimmed[0..cut]}…"
+}
+
+priv fn json_arg(value: view std.json.Value, key: str) -> str {
+    match value.get_view(key) {
+        .Some(field) => (field.as_str() ?? "").clone(),
+        .None => "",
+    }
+}
+
+pub fn tool_call_summary(name: str, arguments: str) -> str {
+    let parsed: Option<std.json.Value> = try {
+        .Some(std.json.Value.parse(arguments.clone())?)
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+    match parsed {
+        .Some(value) => {
+            if name == "bash" {
+                let command = json_arg(value, "command")
+                if !command.is_empty() {
+                    return "$ ${clip_one_line(move command, 120u64)}"
+                }
+            }
+            if name == "read" || name == "write" || name == "edit" {
+                let path = json_arg(value, "path")
+                if !path.is_empty() {
+                    return clip_one_line(move path, 120u64)
+                }
+            }
+            if name == "glob" || name == "grep" || name == "search" {
+                let pattern = json_arg(value, "pattern")
+                let path = json_arg(value, "path")
+                if !pattern.is_empty() {
+                    if path.is_empty() {
+                        return clip_one_line(move pattern, 120u64)
+                    }
+                    return "${clip_one_line(move pattern, 100u64)} in ${clip_one_line(move path, 60u64)}"
+                }
+            }
+            if name == "task" {
+                let description = json_arg(value, "description")
+                let prompt = json_arg(value, "prompt")
+                let preview = if !description.is_empty() { description } else { prompt }
+                if !preview.is_empty() {
+                    return clip_one_line(move preview, 120u64)
+                }
+            }
+            if name == "todo" {
+                let op = json_arg(value, "op")
+                if !op.is_empty() {
+                    return clip_one_line(move op, 40u64)
+                }
+            }
+            clip_one_line(arguments.clone(), 120u64)
+        },
+        .None => clip_one_line(arguments.clone(), 120u64),
+    }
+}
+
+pub fn format_tool_result_block(ok: bool, move output: str, error: str) -> str {
+    let raw = if !ok {
+        if !error.is_empty() { error } else if !output.is_empty() { output.clone() } else { "failed" }
+    } else {
+        output
+    }
+    let clean = sanitize_text(move raw)
+    let trimmed = clean.trim()
+    if trimmed.is_empty() {
+        return if ok { "  ✓ done\n" } else { "  ✘ failed\n" }
+    }
+    let lines = std.text.split(trimmed.clone(), "\n")
+    let out = std.text.with_capacity(trimmed.len() + 64u64)
+    out.push(if ok { "  ✓ result\n" } else { "  ✘ error\n" })
+    let limit = 8u64
+    let i = 0u64
+    while i < lines.len() && i < limit {
+        out.push("  │ ")
+        out.push(clip_one_line(lines[i].clone(), 180u64))
+        out.push("\n")
+        i = i + 1u64
+    }
+    if i < lines.len() {
+        let remaining = lines.len() - i
+        out.push("  │ … ${remaining} more lines\n")
+    }
+    out
+}
+
+pub fn completed_tool_card(name: str, arguments: str, ok: bool, output: str, error: str, duration: u64, phases: Vec<TodoPhase>) -> str {
+    let checklist = name == "todo" && ok && !phases.is_empty()
+    let body = if checklist {
+        let touched = todo_touched_phases(arguments, phases.clone())
+        todo_card_lines(phases, touched)
+    } else {
+        flow_tool_body(name, arguments)
+    }
+    encode_flow_box(flow_tool_kind(name), flow_tool_title(name, arguments), body, ok, if checklist { "" } else { output }, error, duration)
+}
+
+/// Resume recap shown in the status line after a session resume: message and
+/// turn counts plus a short excerpt of the last user prompt (OMP recap parity).
+pub fn render_resume_recap(conversation: Conversation) -> str {
+    let messages = conversation.messages.len()
+    let turns = conversation.turns
+    let last_user = ""
+    for message in conversation.messages {
+        if message.role == "user" {
+            last_user = clip_one_line(message.content.clone(), 60u64)
+        }
+    }
+    if last_user.is_empty() {
+        "session resumed · ${messages} messages · ${turns} turns".clone()
+    } else {
+        "session resumed · ${messages} messages · ${turns} turns · last: ${last_user}".clone()
+    }
+}
+
+/// Renders persisted conversation messages into the frontend transcript form
+/// used on startup/resume, including optional reasoning, tool calls, and
+/// bounded tool-result previews. Copy/selection works over these rendered
+/// raw rows.
+pub fn render_conversation_history(conversation: Conversation, thinking_full: bool, tool_minimal: bool) -> str {
+    let out = std.text.with_capacity(1024u64)
+    // Pair each assistant tool call with its role=tool result so resumed
+    // transcripts show the same combined call+output boxes as live turns.
+    let phases: Vec<TodoPhase> = []
+    let results: Map<str, u64> = Map.new()
+    let next = 0u64
+    for message in conversation.messages {
+        next += 1u64
+        if message.role == "user" {
+            if !message.content.is_empty() {
+                if !out.is_empty() && !out.ends_with("\n\n") {
+                    out.push("\n")
+                }
+                out.push("> ${sanitize_text(message.content.clone())}\n")
+                out.push("\n")
+            }
+        } else if message.role == "assistant" {
+            if message.reasoning is .Some(reasoning) && !reasoning.is_empty() {
+                if thinking_full {
+                    let clean = sanitize_text(reasoning.clone())
+                    out.push("  ∴ ${clean}")
+                    if !clean.ends_with("\n") {
+                        out.push("\n")
+                    }
+                } else {
+                    // Minimal display: persisted reasoning never re-enters the
+                    // transcript; one static indicator line per block marks it.
+                    out.push("${TUI_THINKING_PREFIX}\n")
+                }
+            }
+            if !message.content.is_empty() {
+                out.push("${sanitize_text(message.content.clone())}\n")
+            }
+            if message.error_message is .Some(err_msg) {
+                out.push("✘ Error: ${sanitize_text(err_msg.clone())}\n")
+            }
+            // Providers may reuse call ids on the next assistant turn.
+            results = Map.new()
+            if !message.tool_calls.is_empty() {
+                for j in next..conversation.messages.len() {
+                    let result = conversation.messages[j]
+                    if result.role == "assistant" { break }
+                    if result.role == "tool" && result.tool_call_id is .Some(id) {
+                        for candidate in message.tool_calls {
+                            if candidate.id == id {
+                                results.insert(id.clone(), j)
+                                break
+                            }
+                        }
+                    }
+                }
+            }
+            for call in message.tool_calls {
+                let result_opt: Option<u64> = results.lookup(call.id.clone())
+                let ok = false
+                let output = ""
+                let error = ""
+                let duration_ms = 0u64
+                match result_opt {
+                    .Some(result_pos) => {
+                        let result_message = conversation.messages[result_pos]
+                        let failed = result_message.error_message is .Some(_)
+                        ok = !failed
+                        output = result_message.content.clone()
+                        duration_ms = result_message.duration_ms ?? 0u64
+                        error = match result_message.error_message {
+                            .Some(value) => value.clone(),
+                            .None => "",
+                        }
+                    },
+                    .None => {
+                        ok = false
+                        error = "cancelled before result"
+                    },
+                }
+                if tool_minimal {
+                    // Minimal mode: single compact line with separation
+                    let status = if ok { "✓" } else { "✗" }
+                    let summary = tool_call_summary(call.name.clone(), call.arguments.clone())
+                    if !out.is_empty() && !out.ends_with("\n\n") {
+                        out.push("\n")
+                    }
+                    out.push("${status} ${call.name}: ${summary}\n")
+                    out.push("\n")
+                } else {
+                    let checklist = ok && call.name == "todo" && replay_todo(mut phases, call.arguments)
+                    let encoded = completed_tool_card(call.name, call.arguments, ok, output, error, duration_ms, if checklist { phases.clone() } else { [] })
+                    if !out.is_empty() && !out.ends_with("\n\n") {
+                        out.push("\n")
+                    }
+                    out.push(encoded)
+                    out.push("\n")
+                }
+            }
+        } else if message.role == "tool" {
+            // Paired through the assistant call above. A bare orphan tool
+            // message still renders instead of disappearing.
+            match message.tool_call_id {
+                .Some(id) if results.lookup(id.clone()) is .Some(_) => {},
+                _ => {
+                    let ok = message.error_message is .None
+                    let err = match message.error_message {
+                        .Some(value) => value.clone(),
+                        .None => "",
+                    }
+                    out.push(format_tool_result_block(ok, message.content.clone(), err))
+                },
+            }
+        }
+    }
+    out
+}
+
+pub fn flow_json_arg(value: view std.json.Value, key: str) -> str {
+    match value.get_view(key) {
+        .Some(field) => (field.as_str() ?? "").clone(),
+        .None => "",
+    }
+}
+pub fn flow_tool_body(name: str, arguments: str) -> Vec<str> {
+    let parsed: Option<std.json.Value> = try {
+        .Some(std.json.Value.parse(arguments.clone())?)
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+    let .Some(value) = parsed else {
+        if arguments.is_empty() {
+            return []
+        }
+        return [arguments.clone()]
+    }
+    let lines: Vec<str> = []
+    if name == "bash" {
+        let command = flow_json_arg(value.clone(), "command")
+        if command.is_empty() {
+            lines.push(tool_call_summary(name, arguments.clone()))
+        } else {
+            let command_lines = flow_input_lines(command)
+            for line in command_lines {
+                lines.push(line.clone())
+            }
+        }
+        return lines
+    }
+    if name == "edit" || name == "ast_edit" || name == "apply_patch" || name == "patch" || name == "hashline_edit" {
+        let old = flow_json_arg(value.clone(), "old_string")
+        let old = if old.is_empty() { flow_json_arg(value.clone(), "old_text") } else { old }
+        let new = flow_json_arg(value.clone(), "new_string")
+        let new = if new.is_empty() { flow_json_arg(value.clone(), "new_text") } else { new }
+        flow_push_preview(mut lines, old, "- ", 3u64)
+        flow_push_preview(mut lines, new, "+ ", 3u64)
+        if lines.len() == 0u64 && name != "edit" {
+            lines.push(tool_call_summary(name, arguments.clone()))
+        }
+        return lines
+    }
+    if name == "write" {
+        let content = flow_json_arg(value.clone(), "content")
+        flow_push_preview(mut lines, content, "+ ", 2u64)
+        return lines
+    }
+    if name == "read" {
+        let offset = flow_json_arg(value.clone(), "offset")
+        let limit = flow_json_arg(value.clone(), "limit")
+        if !offset.is_empty() || !limit.is_empty() {
+            lines.push("offset ${offset} · limit ${limit}")
+        }
+    } else {
+        let summary = tool_call_summary(name, arguments.clone())
+        if !summary.is_empty() {
+            lines.push(summary)
+        }
+    }
+    lines
+}
+pub fn flow_input_lines(summary: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let lines = std.text.split(summary.clone(), "\n")
+    let i = 0u64
+    while i < lines.len() && i < 4u64 {
+        let line = flow_clean_field(lines[i].clone())
+        if i == 0u64 {
+            out.push("$ ${line}")
+        } else {
+            out.push("  ${line}")
+        }
+        i += 1u64
+    }
+    if lines.len() > 4u64 {
+        out.push("  … ${lines.len() - 4u64} more lines")
+    }
+    out
+}

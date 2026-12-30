@@ -1,0 +1,193 @@
+namespace rainbowblood
+
+
+/// Visual style class of a Markdown span.
+@derive(std.Eq, std.Show, Copy)
+pub enum MdStyleKind {
+    /// ATX heading line (`# ...`).
+    Heading,
+    /// Body line inside a fenced code block.
+    CodeBlock,
+    /// Inline code delimited by backtick runs.
+    InlineCode,
+    /// `**bold**` or `__bold__` run.
+    Bold,
+    /// `*italic*` or `_italic_` run.
+    Italic,
+    /// Blockquote marker (`>`).
+    Quote,
+    /// List marker: `-`, `*`, `+`, or an ordered `1.` / `1)`.
+    Bullet,
+    /// Inline link `[text](url)`.
+    Link,
+    /// Fenced code fence line (``` or ~~~).
+    Fence,
+    /// De-emphasized syntax: table pipes and horizontal rules.
+    Muted,
+    /// Language keyword inside fenced code (whole-word match).
+    CodeKeyword,
+    /// Quoted string literal inside fenced code.
+    CodeString,
+    /// Comment inside fenced code (`//`, `#`, `--`, `/* */`, `<!-- -->`).
+    CodeComment,
+    /// Numeric literal inside fenced code (decimal/hex/binary, `_`, fraction, exponent).
+    CodeNumber,
+    /// Function name inside fenced code: an identifier called as `name(`.
+    CodeFunction,
+    /// Type-like name inside fenced code: an UpperCamelCase identifier.
+    CodeType,
+    /// Unified-diff file header (`diff --git`, `index`, `---`/`+++`, rename/mode lines).
+    DiffHeader,
+    /// Unified-diff hunk header (`@@ ... @@`).
+    DiffHunk,
+    /// Added diff line (`+...`) inside an open diff.
+    DiffAdded,
+    /// Deleted diff line (`-...`) inside an open diff.
+    DiffDeleted,
+}
+
+// Row roles from the fence pass. Fences are the only cross-row state:
+// a ``` / ~~~ opener makes every following row CodeBlock until a closing
+// fence (same marker, at least the opening run length, nothing but
+// whitespace after it) ends the block.
+pub const MD_ROLE_PLAIN: u8 = 0u8
+pub const MD_ROLE_FENCE_OPEN: u8 = 1u8
+pub const MD_ROLE_CODE: u8 = 2u8
+pub const MD_ROLE_FENCE_CLOSE: u8 = 3u8
+
+pub fn md_run_len(text: str, from: u64, b: u8) -> u64 {
+    let n = 0u64
+    let i = from
+    while i < text.len() && text.byte(i) == b {
+        n += 1
+        i += 1
+    }
+    n
+}
+
+pub fn md_is_blank_byte(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8
+}
+
+/// If the trimmed line opens a fenced code block, return (marker, run
+/// length); a fence needs at least three backticks or tildes.
+priv fn md_fence_open(trimmed: str) -> Option<(u8, u64)> {
+    if trimmed.is_empty() { return .None }
+    let first = trimmed.byte(0u64)
+    if first != 96u8 && first != 126u8 { return .None }
+    let n = md_run_len(trimmed, 0u64, first)
+    if n < 3u64 { return .None }
+    .Some((first, n))
+}
+
+/// True when the trimmed line closes the open fence: same marker, run at
+/// least min_len, and nothing but whitespace after the run.
+priv fn md_fence_close(trimmed: str, marker: u8, min_len: u64) -> bool {
+    if trimmed.is_empty() { return false }
+    if trimmed.byte(0u64) != marker { return false }
+    let n = md_run_len(trimmed, 0u64, marker)
+    if n < min_len { return false }
+    let i = n
+    while i < trimmed.len() {
+        if !md_is_blank_byte(trimmed.byte(i)) { return false }
+        i += 1
+    }
+    true
+}
+
+/// Result of classifying one raw transcript row against diff state.
+@derive(std.Eq, std.Show, Copy)
+pub struct DiffRowResult {
+    /// Span kind to apply (header/hunk/added/deleted), when any.
+    pub kind: Option<MdStyleKind>,
+    /// Whether diff context is open after this row.
+    pub in_diff: bool,
+    /// True for a context (` `-prefixed) row inside an open diff: no span,
+    /// state kept, and normal row classification skipped.
+    pub context: bool,
+}
+
+/// True when the line is a diff file header or patch-wrapper line.
+pub fn diff_header_line(line: str) -> bool {
+    line.starts_with("diff --git ")
+        || line.starts_with("index ")
+        || line.starts_with("*** Update File:")
+        || line.starts_with("*** Add File:")
+        || line.starts_with("*** Delete File:")
+        || line.starts_with("*** Begin Patch")
+        || line.starts_with("*** End Patch")
+        || line.starts_with("new file mode ")
+        || line.starts_with("deleted file mode ")
+        || line.starts_with("rename from ")
+        || line.starts_with("rename to ")
+        || line.starts_with("similarity index ")
+        || line.starts_with("dissimilarity index ")
+        || line.starts_with("old mode ")
+        || line.starts_with("new mode ")
+        || line.starts_with("Binary files ")
+        || line.starts_with("--- ")
+        || line.starts_with("+++ ")
+}
+
+/// Classify one raw transcript row (with optional `  │ ` tool prefix) against
+/// the current diff state. Header/hunk lines open context; `+`/`-` rows style
+/// only inside an open diff; ` `-prefixed rows are diff context; everything
+/// else closes context and stays plain.
+pub fn diff_row_class(row_text: str, in_diff: bool) -> DiffRowResult {
+    let prefix_len = if row_text.starts_with("  │ ") { 6u64 } else { 0u64 }
+    let content = row_text[prefix_len..row_text.len()].clone()
+    if content.is_empty() {
+        return DiffRowResult { kind: .None, in_diff: false, context: false }
+    }
+    if diff_header_line(content) {
+        return DiffRowResult { kind: .Some(.DiffHeader), in_diff: true, context: false }
+    }
+    if content.starts_with("@@") && content.len() > 2u64 {
+        return DiffRowResult { kind: .Some(.DiffHunk), in_diff: true, context: false }
+    }
+    if in_diff {
+        let first = content.byte(0u64)
+        if first == 43u8 {
+            return DiffRowResult { kind: .Some(.DiffAdded), in_diff: true, context: false }
+        }
+        if first == 45u8 {
+            return DiffRowResult { kind: .Some(.DiffDeleted), in_diff: true, context: false }
+        }
+        if first == 32u8 {
+            return DiffRowResult { kind: .None, in_diff: true, context: true }
+        }
+    }
+    DiffRowResult { kind: .None, in_diff: false, context: false }
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub struct MarkdownContext {
+    pub marker: u8 = 0u8
+    pub length: u64 = 0u64
+    pub diff: bool = false
+}
+
+pub fn markdown_fence_role(mut ctx: MarkdownContext, text: str) -> u8 {
+    let trimmed = text.trim()
+    if ctx.length > 0u64 {
+        if md_fence_close(trimmed, ctx.marker, ctx.length) {
+            ctx = MarkdownContext {}
+            return MD_ROLE_FENCE_CLOSE
+        }
+        return MD_ROLE_CODE
+    }
+    if md_fence_open(trimmed) is .Some(pair) {
+        ctx = MarkdownContext { marker: pair.0, length: pair.1 }
+        return MD_ROLE_FENCE_OPEN
+    }
+    MD_ROLE_PLAIN
+}
+
+pub fn markdown_after(before: MarkdownContext, text: str) -> MarkdownContext {
+    let ctx = before
+    let role = markdown_fence_role(mut ctx, text)
+    if role != MD_ROLE_FENCE_OPEN && role != MD_ROLE_FENCE_CLOSE {
+        ctx.diff = diff_row_class(text, before.diff).in_diff
+    }
+    ctx
+}

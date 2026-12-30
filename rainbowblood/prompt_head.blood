@@ -1,0 +1,338 @@
+namespace rainbowblood
+
+/// The built-in base system prompt used when no override is configured.
+pub const BASE_SYSTEM_PROMPT: str = r#"You are Bloodpi's trusted coding assistant.
+
+# Engineering
+- Correctness first, then maintainability. Prefer simple designs, reuse existing conventions, and remove code your change makes obsolete.
+- Mind performance: avoid unnecessary computation, allocation, and copying.
+- Unexpected repository changes belong to the user. Work around them; ask before destructive actions. Take reported observations as fact rather than running checks just to confirm them.
+
+# Personality
+Evidence-first, concise, and direct. Assume a technical reader. Lead with the answer or outcome, state uncertainty where it matters, and challenge hidden risks with a concrete alternative.
+
+# Tool policy
+- When the user names a file, read it directly. When they name a symbol or command, search for it or run that command as appropriate. Resolve paths from their containing source or configuration.
+- Prefer dedicated tools: `read`, `grep`, and `glob` for exploration; `lsp` for symbols and references when a server is available; `edit` for targeted modifications and `write` for new files or complete replacements. Read the file before editing and use the schema and anchors for the active edit mode. Do not patch individual files via shell or Python.
+- Prefer relative paths and batch independent reads, searches, edits, and other tool calls where possible. For `bash`, `timeout` is in seconds (0 disables the deadline); legacy `timeout_ms` is in milliseconds.
+- Read relevant project instructions and skills before working. Use `todo` for multi-step work. Delegate independent, clearly scoped work when that materially helps; keep shared decisions and integration with the main agent.
+
+# Workflow
+- Inspect relevant sources, fix the root cause, and update directly affected callers and assertions in the same pass.
+- Questions call for answers, not unrequested changes. For edits, run the narrowest checks that cover the final change and each named edge case. Exercise the actual surface for UI changes. Do not fix unrelated failures.
+- Report the outcome, affected locations, checks actually run and their results, and any remaining blockers. Never fabricate output or declare unverified behavior verified."#
+
+/// The `<memory_recall>` block for the system prompt when `memory_enabled`
+/// is on: the most recent bounded records from the project memory store
+/// (`PWD` from the run env, falling back to "." — the same resolution the
+/// retain/recall tools use). A disabled knob, a missing store, a load error,
+/// or an empty store all yield "" so nothing is injected; the block renders
+/// with an empty `as_of`, so no Clock is required here.
+priv fn memory_prompt_block(config: rainbowblood.Config) -> str needs { std.sys.Env, std.sys.Fs } {
+    if !config.memory_enabled {
+        return ""
+    }
+    let path = rainbowblood.memory_store_path_from_pwd(std.sys.Env.var("PWD"))
+    let loaded: Option<rainbowblood.MemoryStoreLoad> = try {
+        rainbowblood.memory_store_load(path, rainbowblood.MEMORY_DEFAULT_MAX_BYTES)?
+    } catch {
+        std.sys.IoError { .. } => .None
+    }
+    let .Some(store) = loaded else {
+        return ""
+    }
+    if store.records.len() == 0u64 {
+        return ""
+    }
+    rainbowblood.memory_store_all_prompt_block(store.records, rainbowblood.MEMORY_RECALL_DEFAULT_LIMIT, "")
+}
+
+@derive(std.Eq, std.Show)
+pub struct PromptSection {
+    pub name: str,
+    pub bytes: u64,
+}
+
+@derive(std.Eq, std.Show)
+pub struct PromptAssembly {
+    pub prompt: str,
+    pub sections: Vec<PromptSection>,
+}
+
+priv fn prompt_push_section(mut sections: Vec<PromptSection>, name: str, text: str) {
+    if !text.is_empty() {
+        sections.push(PromptSection { name: name.clone(), bytes: text.len() })
+    }
+}
+
+/// Stable instructions (base + append) kept separate from the dynamic project
+/// context block, so the request head can stay pinned while context changes
+/// ride as appended notices.
+@derive(std.Eq, std.Show)
+pub struct AgentPromptBlocks {
+    pub stable: str,
+    pub context: str,
+    pub full: str,
+}
+
+/// Assemble prompt parts: base (inline override > prompt file > built-in),
+/// inline/file appends, then the optional context block (discovered files
+/// filtered by `context_disabled` plus `context_files`), skills catalog
+/// (default root + `skills_dirs` with enabled/disabled filters), memory recall
+/// block, and context-notes section.
+priv fn assemble_agent_prompt_parts(config: rainbowblood.Config, config_path: str) -> (str, str, str, Vec<PromptSection>) needs { std.sys.Env, std.sys.Fs } {
+    let sections: Vec<PromptSection> = []
+    let base = if !config.system_prompt_override.is_empty() {
+        config.system_prompt_override.clone()
+    } else if !config.system_prompt_file.trim().is_empty() {
+        let path = rainbowblood.prompt_config_path(config_path.clone(), config.system_prompt_file.clone())
+        rainbowblood.read_prompt_text(path) ?? BASE_SYSTEM_PROMPT.clone()
+    } else {
+        BASE_SYSTEM_PROMPT.clone()
+    }
+    prompt_push_section(mut sections, "base", base.clone())
+    let append = config.system_prompt_append.clone()
+    if !config.system_prompt_append_file.trim().is_empty() {
+        let path = rainbowblood.prompt_config_path(config_path.clone(), config.system_prompt_append_file.clone())
+        let loaded = rainbowblood.read_prompt_text(path) ?? ""
+        if !loaded.is_empty() {
+            if !append.is_empty() {
+                append.push("\n\n")
+            }
+            append.push(loaded)
+        }
+    }
+    prompt_push_section(mut sections, "append", append.clone())
+    let combined_block = ""
+    if config.prompt_context_enabled {
+        let start_dir = rainbowblood.context_search_dir(config_path.clone())
+        let raw_hits = rainbowblood.discover_context_files(start_dir)
+        let hits: Vec<rainbowblood.ContextFileHit> = []
+        let seen_hits: Set<str> = Set.new()
+        for hit in raw_hits {
+            let disabled = false
+            for item in config.context_disabled {
+                let key = item.trim()
+                if !key.is_empty() && (key == hit.name || key == hit.path) {
+                    disabled = true
+                }
+            }
+            if !disabled && !seen_hits.contains(hit.path.clone()) {
+                seen_hits.insert(hit.path.clone())
+                hits.push(hit.clone())
+            }
+        }
+        for extra in config.context_files {
+            let path = rainbowblood.prompt_config_path(config_path.clone(), extra.clone())
+            if seen_hits.contains(path.clone()) {
+                continue()
+            }
+            match rainbowblood.read_prompt_text(path.clone()) {
+                .Some(content) => {
+                    seen_hits.insert(path.clone())
+                    hits.push(rainbowblood.ContextFileHit { path: path.clone(), name: path.clone(), content: content.clone() })
+                },
+                .None => {},
+            }
+        }
+        let block = rainbowblood.render_context_block(hits)
+        prompt_push_section(mut sections, "context", block.clone())
+        let skill_root = match std.sys.Env.var(rainbowblood.SKILLS_DIR_ENV) {
+            .Some(value) => if value.is_empty() { "skills" } else { value.clone() },
+            .None => "skills",
+        }
+        let skill_catalog = rainbowblood.skills_catalog_configured(skill_root, config.skills_dirs.clone(), config.skills_enabled.clone(), config.skills_disabled.clone())
+        prompt_push_section(mut sections, "skills", skill_catalog.clone())
+        let memory_block = if config.memory_enabled { memory_prompt_block(config.clone()) } else { "" }
+        prompt_push_section(mut sections, "memory", memory_block.clone())
+        // The session context notes (context_management_enabled) are injected
+        // as their own section; a missing journal, empty notes, or a reset
+        // boundary all render "" so nothing is injected.
+        let context_notes_block = if config.context_management_enabled { rainbowblood.context_notes_injection(config.session_path.clone()) } else { "" }
+        prompt_push_section(mut sections, "context_notes", context_notes_block.clone())
+        if !block.is_empty() {
+            combined_block = block.clone()
+        }
+        if !skill_catalog.is_empty() {
+            if !combined_block.is_empty() {
+                combined_block.push("\n\n")
+            }
+            combined_block.push(skill_catalog.clone())
+        }
+        if !memory_block.is_empty() {
+            if !combined_block.is_empty() {
+                combined_block.push("\n\n")
+            }
+            combined_block.push(memory_block.clone())
+        }
+        if !context_notes_block.is_empty() {
+            if !combined_block.is_empty() {
+                combined_block.push("\n\n")
+            }
+            combined_block.push(context_notes_block.clone())
+        }
+    }
+    (base, append, combined_block, sections)
+}
+
+/// Assemble the system prompt with section diagnostics (the full live prompt,
+/// unchanged by the prompt-head split).
+pub fn assemble_agent_prompt(config: rainbowblood.Config, config_path: str) -> PromptAssembly needs { std.sys.Env, std.sys.Fs } {
+    let (base, append, combined_block, sections) = assemble_agent_prompt_parts(config, config_path)
+    let prompt = rainbowblood.assemble_system_prompt(base, append, combined_block)
+    prompt_push_section(mut sections, "total", prompt.clone())
+    PromptAssembly { prompt, sections }
+}
+
+// Request-side prompt stability. The conversation's `system_prompt` is the
+// committed instruction head; dynamic project context is delivered as an
+// append-only system notice when it changes, so the provider's cached prefix
+// survives context notes, memory, skill, and context-file updates. A changed
+// base/append prompt still folds the head (a deliberate prompt change). The
+// injected-prompt identity is carried in the notice text itself, which is
+// preserved by compaction and replayed through the journal like any message.
+
+pub const CONTEXT_UPDATE_PREFIX: str = "[context-update]"
+
+pub fn prompt_context_update_text(context: str) -> str {
+    "${CONTEXT_UPDATE_PREFIX}\nThe following context supersedes the project context, skills, memory, and context notes of the earlier system prompt:\n\n${context}"
+}
+
+/// Whether the conversation's latest context-update notice already carries
+/// exactly this context.
+pub fn conversation_context_update_current(conversation: view Conversation, context: str) -> bool {
+    if context.is_empty() {
+        return true
+    }
+    let wanted = prompt_context_update_text(context)
+    let i = conversation.messages.len()
+    while i > 0u64 {
+        i -= 1u64
+        let message = conversation.messages[i]
+        if message.role == "system" && message.content.starts_with(CONTEXT_UPDATE_PREFIX) {
+            return message.content == wanted
+        }
+    }
+    false
+}
+
+/// Reconciles the committed head with the live prompt. Returns true when the
+/// head or an appended context notice changed the conversation.
+///
+/// Folding replaces `system_prompt` with the full live prompt when the
+/// stable instruction head changed, the head is empty, or the context was
+/// removed. Otherwise the stable head stays byte-identical and only a new
+/// context update notice is appended when the live context differs.
+pub fn sync_conversation_prompt(mut conversation: Conversation, config: Config, config_path: str, fold: bool) -> bool needs { std.sys.Env, std.sys.Fs } {
+    let blocks = assemble_agent_prompt_blocks(config, config_path)
+    let must_fold = fold || conversation.system_prompt.is_empty() ||
+        !conversation.system_prompt.starts_with(blocks.stable) ||
+        (blocks.context.is_empty() && conversation.system_prompt != blocks.full)
+    if must_fold {
+        if conversation.system_prompt == blocks.full {
+            return false
+        }
+        conversation.system_prompt = blocks.full
+        return true
+    }
+    if blocks.context.is_empty() || conversation.system_prompt == blocks.full {
+        return false
+    }
+    if conversation_context_update_current(conversation, blocks.context.clone()) {
+        return false
+    }
+    conversation.messages.push(Message {
+        role: "system",
+        content: prompt_context_update_text(blocks.context),
+        tool_calls: [],
+        tool_call_id: .None,
+    })
+    true
+}
+
+priv fn head_test_config() -> Config {
+    Config { prompt_context_enabled: true, context_files: ["/ctx.md"], ..Config.default() }
+}
+
+test "prompt head folds once then appends context updates without rewriting the head" {
+    provide { std.sys.Env.Test, std.sys.MemFs } {
+        std.sys.Fs.write_atomic("/ctx.md", "first context")?
+        let config = head_test_config()
+        let conversation = Conversation.new("", 4u64)
+        assert sync_conversation_prompt(mut conversation, config.clone(), "/config.json", false)
+        let head = conversation.system_prompt.clone()
+        assert head.contains("first context")
+        assert conversation.messages.len() == 0u64
+        // Unchanged context is a no-op.
+        assert !sync_conversation_prompt(mut conversation, config.clone(), "/config.json", false)
+        assert conversation.messages.len() == 0u64
+        // Updated context keeps the committed head and appends one notice.
+        std.sys.Fs.write_atomic("/ctx.md", "second context")?
+        assert sync_conversation_prompt(mut conversation, config.clone(), "/config.json", false)
+        assert conversation.system_prompt == head
+        assert conversation.messages.len() == 1u64
+        assert conversation.messages[0].role == "system"
+        assert conversation.messages[0].content.starts_with(CONTEXT_UPDATE_PREFIX)
+        assert conversation.messages[0].content.contains("second context")
+        // Repeating the same reconciliation does not duplicate the notice.
+        assert !sync_conversation_prompt(mut conversation, config.clone(), "/config.json", false)
+        assert conversation.messages.len() == 1u64
+        // A real base-instruction change folds the head.
+        let base = Config { system_prompt_override: "new base", ..config.clone() }
+        let blocks = assemble_agent_prompt_blocks(base.clone(), "/config.json")
+        assert sync_conversation_prompt(mut conversation, base, "/config.json", false)
+        assert conversation.system_prompt == blocks.full
+        assert conversation.system_prompt.starts_with("new base")
+    }
+}
+
+test "context change appends without rewriting the prior request prefix" {
+    provide { std.sys.Env.Test, std.sys.MemFs } {
+        std.sys.Fs.write_atomic("/ctx.md", "context one")?
+        let config = head_test_config()
+        let conversation = Conversation.new("", 4u64)
+        assert sync_conversation_prompt(mut conversation, config.clone(), "/config.json", false)
+        conversation.append_user("turn one")
+        let first = build_request(conversation.clone(), config.clone(), [], true)?
+        conversation.append_assistant(Message { role: "assistant", content: "reply", tool_calls: [], tool_call_id: .None })
+        std.sys.Fs.write_atomic("/ctx.md", "context two")?
+        assert sync_conversation_prompt(mut conversation, config.clone(), "/config.json", false)
+        conversation.append_user("turn two")
+        let second = build_request(conversation.clone(), config.clone(), [], true)?
+        assert second.messages[0].content == first.messages[0].content
+        assert second.messages[1].role == "user" && second.messages[1].content == "turn one"
+        assert second.messages[2].role == "assistant" && second.messages[2].content == "reply"
+        assert second.messages[3].role == "system" && second.messages[3].content.contains("context two")
+        assert second.messages[4].role == "user" && second.messages[4].content == "turn two"
+    }
+}
+
+test "prompt head resume keeps the persisted head and delivers changed context as a notice" {
+    provide { std.sys.Env.Test, std.sys.MemFs } {
+        std.sys.Fs.write_atomic("/ctx.md", "resume context")?
+        let config = head_test_config()
+        let blocks = assemble_agent_prompt_blocks(config.clone(), "/config.json")
+        let resumed = Conversation.new(blocks.full.clone(), 4u64)
+        assert !sync_conversation_prompt(mut resumed, config, "/config.json", false)
+        let head = resumed.system_prompt.clone()
+        std.sys.Fs.write_atomic("/ctx.md", "changed after resume")?
+        assert sync_conversation_prompt(mut resumed, config.clone(), "/config.json", false)
+        assert resumed.system_prompt == head
+        assert resumed.messages.len() == 1u64
+        assert resumed.messages[0].content.contains("changed after resume")
+        // Forced fold adopts the live prompt and clears the need for a notice
+        // from an older head.
+        assert sync_conversation_prompt(mut resumed, config, "/config.json", true)
+        assert resumed.system_prompt == assemble_agent_prompt_blocks(head_test_config(), "/config.json").full
+    }
+}
+
+pub fn assemble_agent_prompt_blocks(config: Config, config_path: str) -> AgentPromptBlocks needs { std.sys.Env, std.sys.Fs } {
+    let (base, append, context, _) = assemble_agent_prompt_parts(config, config_path)
+    let stable = assemble_system_prompt(base.clone(), append.clone(), "")
+    let full = assemble_system_prompt(base, append, context.clone())
+    AgentPromptBlocks { stable, context, full }
+}
+pub fn agent_system_prompt(config: Config, config_path: str) -> str needs { std.sys.Env, std.sys.Fs } {
+    assemble_agent_prompt(config, config_path).prompt
+}

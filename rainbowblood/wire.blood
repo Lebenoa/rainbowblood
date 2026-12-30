@@ -1,0 +1,2445 @@
+namespace rainbowblood
+
+@derive(std.Json)
+pub struct ToolSpec {
+    pub name: str
+    pub description: str
+    pub parameters: std.json.Value
+}
+
+@derive(std.Json)
+pub struct ProviderFunctionCall {
+    pub name: str
+    pub arguments: str
+}
+
+@derive(std.Json)
+pub struct ProviderToolCall {
+    pub id: str
+    pub r#type: str = "function"
+    pub function: ProviderFunctionCall
+}
+
+@derive(std.Json)
+pub struct ProviderMessage {
+    pub role: str
+    pub content: str
+    pub tool_calls: Vec<ProviderToolCall> = []
+    pub tool_call_id: Option<str> = .None
+    /// Reasoning of a previous assistant turn, replayed so the model keeps
+    /// its thinking chain across tool-call rounds (interleaved thinking).
+    /// Omitted when empty; providers that do not accept the field ignore it.
+    @std.Json(omit_empty: true)
+    pub reasoning: Option<str> = .None
+}
+
+@derive(std.Json)
+pub struct ProviderToolFunction {
+    pub name: str
+    pub description: str
+    pub parameters: std.json.Value
+}
+
+@derive(std.Json)
+pub struct ProviderTool {
+    pub r#type: str = "function"
+    pub function: ProviderToolFunction
+}
+
+@derive(std.Json)
+pub struct ProviderStreamOptions {
+    pub include_usage: bool = true
+}
+
+@derive(std.Json)
+pub struct ProviderRequest {
+    pub model: str
+    pub messages: Vec<ProviderMessage>
+    pub tools: Vec<ProviderTool> = []
+    pub stream: bool = false
+    @std.Json(omit_empty: true)
+    pub stream_options: Option<ProviderStreamOptions> = .None
+    @std.Json(omit_empty: true)
+    pub max_tokens: Option<u64> = .None
+    @std.Json(omit_empty: true)
+    pub reasoning_effort: Option<str> = .None
+    @std.Json(omit_empty: true)
+    pub service_tier: Option<str> = .None
+    @std.Json(omit_empty: true)
+    pub temperature: Option<f64> = .None
+    @std.Json(omit_empty: true)
+    pub top_p: Option<f64> = .None
+    @std.Json(omit_empty: true)
+    pub seed: Option<u64> = .None
+    @std.Json(omit_empty: true)
+    pub stop: Vec<str> = []
+}
+
+@derive(std.Json)
+pub struct ResponseFunctionCall {
+    pub name: str
+    pub arguments: str
+}
+
+@derive(std.Json)
+pub struct ResponseToolCall {
+    pub id: str
+    pub function: ResponseFunctionCall
+}
+
+@derive(std.Json)
+pub struct ResponseMessage {
+    pub role: str = "assistant"
+    pub content: Option<str> = .None
+    pub tool_calls: Vec<ResponseToolCall> = []
+}
+
+@derive(std.Json)
+pub struct ResponseChoice {
+    pub message: ResponseMessage
+}
+
+@derive(std.Json)
+pub struct ProviderResponse {
+    pub choices: Vec<ResponseChoice>
+}
+
+/// Bounds raw tool-argument text for parse-error diagnostics: the first 512 bytes
+/// cut at a UTF-8 scalar boundary, plus a truncation suffix naming the dropped
+/// characters, matching the reference's bounded raw diagnostic.
+priv fn bound_raw_arguments(raw: str) -> str {
+    let limit: u64 = 512
+    if raw.len() <= limit {
+        return raw.clone()
+    }
+    let cut = std.text.floor_char_boundary(raw, limit)
+    let dropped = std.text.char_count(raw) - std.text.char_count(raw[0..cut])
+    "${raw[0..cut]}… [truncated ${dropped} chars]"
+}
+
+/// Diagnostic arguments for raw text that does not parse: an object carrying the
+/// parse error and the bounded raw text, never partially recovered keys.
+priv fn invalid_tool_call_arguments(raw: str, message: str) -> std.json.Value {
+    let diag = std.json.object()
+    diag.push("__parseError", .Str { value: message.clone() })
+    diag.push("__rawJson", .Str { value: bound_raw_arguments(raw) })
+    std.json.ObjectBuilder.finish(diag)
+}
+
+/// OpenAI Chat Completions requires `function.arguments` to be a JSON string,
+/// never an inline JSON object. Valid object text is compacted to canonical
+/// JSON; malformed, blank, or non-object history becomes a valid bounded
+/// diagnostic JSON string so one corrupt entry cannot fail the whole request.
+priv fn convert_arguments(raw: str) -> str {
+    let parsed: Option<std.json.Value> = try {
+        .Some(std.json.Value.parse(raw)?)
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+    match parsed {
+        .Some(value) => {
+            if value.is_object() {
+                return std.json.encode(value)
+            }
+        },
+        .None => {},
+    }
+    std.json.encode(invalid_tool_call_arguments(raw.clone(), "arguments must be a JSON object"))
+}
+
+priv fn convert_call(call: view ToolCall) -> ProviderToolCall fails { std.json.Bad } {
+    ProviderToolCall {
+        id: call.id.clone(),
+        function: ProviderFunctionCall {
+            name: call.name.clone(),
+            arguments: convert_arguments(call.arguments),
+        },
+    }
+}
+
+priv fn convert_message(message: view Message) -> ProviderMessage fails { std.json.Bad } {
+    let calls = []
+    for call in message.tool_calls {
+        calls.push(convert_call(call)?)
+    }
+    // Reasoning replays only for assistant turns that carry it; other roles
+    // and empty reasoning stay `.None` so the field is omitted on the wire.
+    let reasoning: Option<str> = if message.role == "assistant" {
+        match message.reasoning {
+            .Some(text) if !text.is_empty() => .Some(text.clone()),
+            _ => .None,
+        }
+    } else {
+        .None
+    }
+    ProviderMessage {
+        role: message.role.clone(),
+        content: message.content.clone(),
+        tool_calls: calls,
+        tool_call_id: message.tool_call_id.clone(),
+        reasoning,
+    }
+}
+
+/// Wire spelling for one configured reasoning effort. `off` means "no
+/// reasoning" and is sent as `none` (the OpenAI/Responses spelling OMP uses);
+/// everything else passes through unchanged.
+pub fn reasoning_effort_wire_value(effort: str) -> str {
+    let trimmed = effort.trim()
+    if trimmed == "off" || trimmed == "none" {
+        return "none"
+    }
+    trimmed.clone()
+}
+
+priv fn model_qualifier_reasoning_effort(model: str) -> Option<str> {
+    let parsed = parse_model_ref(model)
+    let .Some(level) = parsed.level else { return .None }
+    if level == "minimal" || level == "low" || level == "medium" || level == "high" {
+        return .Some(level)
+    }
+    if level == "xhigh" || level == "max" || level == "persistent" {
+        return .Some("high")
+    }
+    if level == "off" {
+        return .Some("none")
+    }
+    .None
+}
+
+priv fn model_qualifier_service_tier(model: str) -> Option<str> {
+    let parsed = parse_model_ref(model)
+    let .Some(speed) = parsed.speed else { return .None }
+    if speed == "fast" || speed == "ultrafast" {
+        return .Some("priority")
+    }
+    if speed == "slow" {
+        return .Some("flex")
+    }
+    .None
+}
+
+test "qualified model routes keep exact IDs and use the selected provider" {
+    let config = Config {
+        active_provider: "a",
+        model: "b/local:fast",
+        providers: [
+            ProviderProfile { id: "a", kind: .OpenAiCompatible, base_url: "https://a.example/v1", api_key_env: .Some("A_KEY") },
+            ProviderProfile { id: "b", kind: .OpenAiCompatible, base_url: "https://b.example/v1", api_key_env: .Some("B_KEY") },
+        ],
+        models: [ModelProfile { id: "local:fast", provider: .Some("b"), context_window: 8192u64, max_output_tokens: 100u64, local: true }],
+        ..Config.default()
+    }
+    let conversation = Conversation.new("", 1u64)
+    let request = build_request(conversation, config, [], true)?
+    assert config.resolved_provider_url() == "https://b.example/v1" && config.resolved_api_key_env() == "B_KEY"
+    assert request.model == "local:fast" && request.service_tier.is_none()
+    config.model = "b/unknown:fast"
+    let fallback = build_request(conversation, config, [], true)?
+    assert fallback.model == "unknown" && fallback.service_tier == .Some("priority")
+    config.model = "org/model"
+    assert config.resolved_provider_url() == "https://a.example/v1"
+    assert (build_request(conversation, config, [], true)?).model == "org/model"
+}
+
+pub fn build_request(conversation: view Conversation, config: Config, specs: [ToolSpec], stream: bool) -> ProviderRequest fails { std.json.Bad } {
+    let messages = []
+    if !conversation.system_prompt.is_empty() {
+        messages.push(ProviderMessage {
+            role: "system",
+            content: conversation.system_prompt.clone(),
+            tool_calls: [],
+            tool_call_id: .None,
+            reasoning: .None,
+        })
+    }
+    if !conversation.goal_context.is_empty() {
+        messages.push(ProviderMessage {
+            role: "system",
+            content: conversation.goal_context.clone(),
+            tool_calls: [],
+            tool_call_id: .None,
+            reasoning: .None,
+        })
+    }
+    for message in conversation.messages {
+        // Failed stream attempts are persisted as diagnostic assistant messages
+        // with empty content. They are not valid chat history and poison every
+        // later request (strict local servers answer HTTP 400); never send them.
+        if message.role == "assistant" && message.stop_reason == .Some("error") {
+            continue()
+        }
+        if message.role == "assistant" && message.content.is_empty() && message.tool_calls.is_empty() {
+            continue()
+        }
+        messages.push(convert_message(message)?)
+    }
+    let tools = []
+    for spec in specs {
+        tools.push(ProviderTool {
+            function: ProviderToolFunction {
+                name: spec.name.clone(),
+                description: spec.description.clone(),
+                parameters: spec.parameters.clone(),
+            },
+        })
+    }
+    let resolved_max_tokens = config.resolved_max_tokens()
+    let wire_model_id = config.resolve_model_id(config.model.clone())
+    let literal = config.literal_model_profile(config.model).is_some()
+    let qualifier_effort: Option<str> = if literal { .None } else { model_qualifier_reasoning_effort(config.model) }
+    let config_effort = config.resolved_reasoning_effort()
+    let reasoning_effort: Option<str> = if qualifier_effort is .Some(_) {
+        qualifier_effort
+    } else if !config_effort.is_empty() {
+        Option.Some(reasoning_effort_wire_value(config_effort))
+    } else {
+        Option.None
+    }
+    ProviderRequest {
+        model: wire_model_id,
+        messages,
+        tools,
+        stream,
+        stream_options: if stream { .Some(ProviderStreamOptions { include_usage: true }) } else { .None },
+        max_tokens: if resolved_max_tokens > 0u64 { .Some(resolved_max_tokens) } else { .None },
+        reasoning_effort,
+        service_tier: if literal { .None } else { model_qualifier_service_tier(config.model) },
+        temperature: config.resolved_temperature(),
+        top_p: config.resolved_top_p(),
+        seed: config.resolved_seed(),
+        stop: config.stop.clone(),
+    }
+}
+
+/// Merge arbitrary provider request parameters into an already-encoded body.
+/// Protocol fields already present in the base body always win; provider
+/// params may add any provider-specific key.
+pub fn merge_provider_params(base_text: str, extra_text: str) -> str {
+    if extra_text.trim().is_empty() {
+        return base_text.clone()
+    }
+    let base_val: Option<std.json.Value> = try { .Some(std.json.Value.parse(base_text.clone())?) } catch { std.json.Bad { .. } => .None }
+    let extra_val: Option<std.json.Value> = try { .Some(std.json.Value.parse(extra_text.clone())?) } catch { std.json.Bad { .. } => .None }
+    let .Some(.Object { keys: bk, values: bv }) = base_val else { return base_text.clone() }
+    let .Some(.Object { keys: ek, values: ev }) = extra_val else { return base_text.clone() }
+    let builder = std.json.object()
+    let i = 0u64
+    while i < bk.len() && i < bv.len() {
+        builder.push(bk.get(i).clone(), bv.get(i).clone())
+        i += 1u64
+    }
+    let j = 0u64
+    while j < ek.len() && j < ev.len() {
+        let key = ek.get(j).clone()
+        let present = false
+        let n = builder.keys.len()
+        let bi = 0u64
+        while bi < n {
+            if builder.keys.get(bi) == key {
+                present = true
+                break()
+            }
+            bi += 1u64
+        }
+        if !present {
+            builder.push(key, ev.get(j).clone())
+        }
+        j += 1u64
+    }
+    std.json.encode(builder.finish())
+}
+
+/// Build one OpenAI Codex Responses API request body. Bloodpi conversations
+/// map to `instructions` (system prompt) plus `input` items: user messages,
+/// assistant `output_text` messages, `function_call` items for tool calls, and
+/// `function_call_output` items for tool results. `store: false` and
+/// `stream: true` are required by the ChatGPT Codex backend; sampling and
+/// output-cap parameters are intentionally omitted because that backend
+/// rejects them.
+pub fn codex_provider_request_body(config: Config, request: ProviderRequest) -> str {
+    let instructions = ""
+    let message_index = 0u64
+    let input: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    for message in request.messages {
+        if message.role == "system" {
+            if !message.content.is_empty() {
+                if message_index == 0u64 {
+                    instructions = message.content.clone()
+                } else {
+                    // Later system notices are appended context, never a rewrite
+                    // of the instruction head: send them as ordered developer
+                    // input so the cached prefix stays intact.
+                    let item = std.json.object()
+                    item.push("type", .Str { value: "message" })
+                    item.push("role", .Str { value: "developer" })
+                    let part = std.json.object()
+                    part.push("type", .Str { value: "input_text" })
+                    part.push("text", .Str { value: message.content.clone() })
+                    let parts: buf<std.json.Value> = std.buf.new<std.json.Value>()
+                    parts.push(part.finish())
+                    item.push("content", .List { items: parts })
+                    input.push(item.finish())
+                }
+            }
+        } else if message.role == "tool" {
+            let item = std.json.object()
+            item.push("type", .Str { value: "function_call_output" })
+            let call_id = match message.tool_call_id {
+                .Some(value) => value.clone(),
+                .None => "",
+            }
+            item.push("call_id", .Str { value: call_id })
+            item.push("output", .Str { value: message.content.clone() })
+            input.push(item.finish())
+        } else if message.role == "assistant" {
+            if !message.content.is_empty() {
+                let item = std.json.object()
+                item.push("type", .Str { value: "message" })
+                item.push("role", .Str { value: "assistant" })
+                let part = std.json.object()
+                part.push("type", .Str { value: "output_text" })
+                part.push("text", .Str { value: message.content.clone() })
+                let parts: buf<std.json.Value> = std.buf.new<std.json.Value>()
+                parts.push(part.finish())
+                item.push("content", .List { items: parts })
+                input.push(item.finish())
+            }
+            for call in message.tool_calls {
+                let item = std.json.object()
+                item.push("type", .Str { value: "function_call" })
+                item.push("call_id", .Str { value: call.id.clone() })
+                item.push("name", .Str { value: call.function.name.clone() })
+                item.push("arguments", .Str { value: call.function.arguments.clone() })
+                input.push(item.finish())
+            }
+        } else {
+            let item = std.json.object()
+            item.push("type", .Str { value: "message" })
+            item.push("role", .Str { value: "user" })
+            let part = std.json.object()
+            part.push("type", .Str { value: "input_text" })
+            part.push("text", .Str { value: message.content.clone() })
+            let parts: buf<std.json.Value> = std.buf.new<std.json.Value>()
+            parts.push(part.finish())
+            item.push("content", .List { items: parts })
+            input.push(item.finish())
+        }
+        message_index += 1u64
+    }
+    let root = std.json.object()
+    root.push("model", .Str { value: request.model.clone() })
+    let cache_key = Config.prompt_cache_key(config)
+    if !cache_key.is_empty() {
+        root.push("prompt_cache_key", .Str { value: cache_key })
+    }
+    if !instructions.is_empty() {
+        root.push("instructions", .Str { value: instructions })
+    }
+    root.push("input", .List { items: input })
+    if !request.tools.is_empty() {
+        let tools: buf<std.json.Value> = std.buf.new<std.json.Value>()
+        for tool in request.tools {
+            let obj = std.json.object()
+            obj.push("type", .Str { value: "function" })
+            obj.push("name", .Str { value: tool.function.name.clone() })
+            obj.push("description", .Str { value: tool.function.description.clone() })
+            obj.push("parameters", tool.function.parameters.clone())
+            tools.push(obj.finish())
+        }
+        root.push("tools", .List { items: tools })
+    }
+    root.push("stream", .Bool { value: true })
+    root.push("store", .Bool { value: false })
+    if request.reasoning_effort is .Some(effort) && !effort.is_empty() {
+        let reasoning = std.json.object()
+        reasoning.push("effort", .Str { value: reasoning_effort_wire_value(effort.clone()) })
+        root.push("reasoning", reasoning.finish())
+    }
+    if request.service_tier is .Some(tier) && !tier.is_empty() {
+        root.push("service_tier", .Str { value: tier.clone() })
+    }
+    let base = std.json.encode(root.finish())
+    merge_provider_params(base, config.resolved_request_params())
+}
+
+@derive(Copy)
+priv enum ToolFieldType { Str, Int, Number, Bool }
+
+/// One declared argument of a tool. The declared fields are the single source for
+/// both the wire schema and the pre-dispatch validation, so the two cannot drift.
+priv struct ToolField {
+    pub name: str,
+    pub r#type: ToolFieldType,
+    pub required: bool,
+    /// Model-facing parameter documentation emitted into the wire schema when
+    /// the field is advertised. Empty means no `description` key is emitted.
+    pub description: str = "",
+    pub nullable: bool = false,
+    /// Execution-only arguments are validated but not advertised to providers.
+    pub advertised: bool = true,
+}
+
+priv fn field_type_name(field_type: ToolFieldType) -> str {
+    match field_type {
+        .Str => "string",
+        .Int => "integer",
+        .Number => "number",
+        .Bool => "boolean",
+    }
+}
+
+/// The single name inventory used by schemas, provider specifications, and suggestions.
+/// `search` is kept in the advertised list as a legacy alias of `grep` so existing
+/// provider prompts and specs keep working; dispatch and validation normalize it
+/// (and any casing/alias variant) to `grep` via {@link resolve_tool_name}, so the
+/// advertised `search` schema is only a wire-format surface: a `search` call runs
+/// as `grep` under the grep schema. The legacy `search` `timeout_ms` argument is
+/// deliberately not advertised and not applied (unknown arguments are ignored,
+/// and the global `RunConfig.timeout_ms` governs grep execution instead).
+priv const ADVERTISED_TOOL_NAMES: [str; 11] = [
+    "bash", "read", "write", "search", "edit", "glob", "grep", "todo", "task", "wait", "eval",
+]
+
+/// Declared arguments for a tool name, or .None for unknown tools.
+priv fn tool_fields(name: str) -> Option<Vec<ToolField>> {
+    if name == ADVERTISED_TOOL_NAMES[0] {
+        .Some([
+            ToolField { name: "command", r#type: .Str, required: true },
+            ToolField { name: "cwd", r#type: .Str, required: false },
+            ToolField { name: "timeout_ms", r#type: .Int, required: false },
+            ToolField { name: "timeout", r#type: .Number, required: false },
+            ToolField { name: "pty", r#type: .Bool, required: false },
+            ToolField { name: "notify", r#type: .Str, required: false },
+            ToolField { name: "name", r#type: .Str, required: false },
+        ])
+    } else if name == ADVERTISED_TOOL_NAMES[1] {
+        .Some([
+            ToolField { name: "path", r#type: .Str, required: true, description: "File path, optionally with a line selector: :N, :N-M, :N+K, :-N, a :M,N,K list, or :raw. A directory path lists its tree" },
+        ])
+    } else if name == ADVERTISED_TOOL_NAMES[2] {
+        .Some([
+            ToolField { name: "path", r#type: .Str, required: true, description: "File path to create or overwrite" },
+            ToolField { name: "content", r#type: .Str, required: true, description: "Complete file content" },
+        ])
+    } else if name == ADVERTISED_TOOL_NAMES[3] {
+        .Some([
+            ToolField { name: "pattern", r#type: .Str, required: true, description: "Regular expression to search for" },
+            ToolField { name: "path", r#type: .Str, required: false, description: "File, directory, or glob to search; omitted searches the workspace" },
+        ])
+    } else if name == ADVERTISED_TOOL_NAMES[4] {
+        .Some([
+            ToolField { name: "path", r#type: .Str, required: true, description: "File to edit" },
+            ToolField { name: "old_string", r#type: .Str, required: true, description: "Exact text to replace; must be unique unless replace_all is set" },
+            ToolField { name: "new_string", r#type: .Str, required: true, description: "Replacement text" },
+            ToolField { name: "replace_all", r#type: .Bool, required: false, description: "Replace every occurrence instead of requiring a unique match" },
+        ])
+    } else if name == ADVERTISED_TOOL_NAMES[5] {
+        .Some([
+            ToolField { name: "path", r#type: .Str, required: false, description: "Glob pattern or directory to search; omitted searches the workspace root" },
+            ToolField { name: "hidden", r#type: .Bool, required: false, description: "Include hidden (dot) files and directories (default false)" },
+            ToolField { name: "gitignore", r#type: .Bool, required: false, description: "Respect .gitignore rules (default true)" },
+            ToolField { name: "limit", r#type: .Int, required: false, description: "Maximum number of entries to return" },
+            ToolField { name: "pattern", r#type: .Str, required: false, advertised: false },
+        ])
+    } else if name == ADVERTISED_TOOL_NAMES[6] {
+        .Some([
+            ToolField { name: "pattern", r#type: .Str, required: true, description: "Regular expression to search for (Rust regex syntax, ripgrep engine)" },
+            ToolField { name: "path", r#type: .Str, required: false, description: "File, directory, or glob to search; omitted searches the workspace" },
+            ToolField { name: "case", r#type: .Bool, required: false, description: "Case-sensitive match (default true)" },
+            ToolField { name: "gitignore", r#type: .Bool, required: false, description: "Respect .gitignore rules (default true)" },
+            ToolField { name: "skip", r#type: .Number, required: false, nullable: true, description: "Matches to skip for pagination" },
+        ])
+    } else if name == ADVERTISED_TOOL_NAMES[7] {
+        // The todo schema is hand-built below; this entry exists for registry
+        // membership and tool-name suggestions.
+        .Some([
+            ToolField { name: "op", r#type: .Str, required: true },
+        ])
+    } else if name == ADVERTISED_TOOL_NAMES[8] {
+        .Some([
+            ToolField { name: "prompt", r#type: .Str, required: true, description: "Task instructions for the subagent" },
+            ToolField { name: "description", r#type: .Str, required: false, description: "Short label describing the task" },
+            ToolField { name: "model", r#type: .Str, required: false, description: "Model override for the subagent" },
+            ToolField { name: "profile", r#type: .Str, required: false, description: "Agent profile to run" },
+            ToolField { name: "background", r#type: .Bool, required: false, description: "Run in the background; collect results later with wait" },
+            ToolField { name: "merge", r#type: .Str, required: false, description: "Merge completed isolated tasks back into the lead's branch: \"all\" or a list of task ids" },
+        ])
+    } else if name == ADVERTISED_TOOL_NAMES[9] {
+        .Some([
+            ToolField { name: "timeout_ms", r#type: .Int, required: false, description: "Milliseconds to wait for background tasks" },
+        ])
+    } else if name == ADVERTISED_TOOL_NAMES[10] {
+        .Some([
+            ToolField { name: "code", r#type: .Str, required: true },
+            ToolField { name: "language", r#type: .Str, required: false },
+            ToolField { name: "timeout_ms", r#type: .Int, required: false },
+            ToolField { name: "stdin", r#type: .Str, required: false },
+            ToolField { name: "cwd", r#type: .Str, required: false },
+        ])
+    } else if name == "jobs" {
+        .Some([
+            ToolField { name: "action", r#type: .Str, required: false, description: "list, collect, or cancel" },
+            ToolField { name: "id", r#type: .Str, required: false, description: "Optional job id" },
+        ])
+    } else if name == "web_search" {
+        // Gated tool: advertised only when `web_search_enabled`, but always a
+        // known dispatch name so a stray call gets the explicit disabled
+        // error instead of "not found". Validation delegates to
+        // web_search_validate_args and the wire schema is hand-built below
+        // (recency/provider carry enum vocabularies ToolField cannot express).
+        .Some([
+            ToolField { name: "query", r#type: .Str, required: true },
+            ToolField { name: "recency", r#type: .Str, required: false },
+            ToolField { name: "limit", r#type: .Int, required: false },
+            ToolField { name: "provider", r#type: .Str, required: false },
+        ])
+    } else if name == "github" {
+        // Gated tool: advertised only when `github_enabled`, but always a
+        // known dispatch name. Validation delegates to github_validate_arguments
+        // and the wire schema comes from github_tool_parameters(); this entry
+        // exists for registry membership and tool-name suggestions.
+        .Some([
+            ToolField { name: "op", r#type: .Str, required: true },
+        ])
+    } else if name == "gitlab" {
+        // Gated tool: advertised only when `gitlab_enabled`, but always a
+        // known dispatch name so a stray call gets the explicit disabled
+        // error instead of "not found". Validation delegates to
+        // gitlab_validate_arguments and the wire schema comes from
+        // gitlab_tool_parameters() (the op enum and the anyOf `mr` field
+        // ToolField cannot express); this entry exists for registry
+        // membership and tool-name suggestions.
+        .Some([
+            ToolField { name: "op", r#type: .Str, required: true },
+        ])
+    } else if name == "ast_grep" {
+        // Gated tool: advertised only when `ast_grep_enabled`, but always a
+        // known dispatch name. Validation delegates to ast_grep_validate_arguments
+        // and the wire schema comes from ast_grep_tool_parameters(); this entry
+        // exists for registry membership and tool-name suggestions.
+        .Some([
+            ToolField { name: "pat", r#type: .Str, required: true },
+            ToolField { name: "path", r#type: .Str, required: false },
+            ToolField { name: "lang", r#type: .Str, required: false },
+            ToolField { name: "skip", r#type: .Number, required: false },
+        ])
+    } else if name == "lsp" {
+        .Some([
+            ToolField { name: "action", r#type: .Str, required: true },
+            ToolField { name: "file", r#type: .Str, required: true },
+            ToolField { name: "line", r#type: .Int, required: false },
+            ToolField { name: "column", r#type: .Int, required: false },
+            ToolField { name: "symbol", r#type: .Str, required: false, description: "Whole symbol to locate instead of column; optional line limits the search" },
+        ])
+    } else if name == "debug" {
+        // The debug schema is hand-built by debug_tool_parameters(); this
+        // entry keeps the name in the known-tool registry.
+        .Some([
+            ToolField { name: "action", r#type: .Str, required: true, advertised: false },
+        ])
+    } else if name == "ask" {
+        // Gated tool: advertised only when `ask_enabled`, but always a
+        // known dispatch name. Validation delegates to ask_validate_arguments
+        // and the wire schema comes from ask_tool_parameters(); this entry
+        // exists for registry membership and tool-name suggestions. `options`
+        // is an array-of-strings field that ToolField cannot express.
+        .Some([
+            ToolField { name: "prompt", r#type: .Str, required: true },
+        ])
+    } else if name == "retain" {
+        // Gated tool: advertised only when `memory_enabled`, but always a
+        // known dispatch name so a stray call gets the explicit disabled
+        // error instead of "not found". Validation delegates to
+        // retain_validate_arguments and the wire schema is hand-built below
+        // (`tags` is an array-of-strings field that ToolField cannot
+        // express); this entry exists for registry membership and suggestions.
+        .Some([
+            ToolField { name: "content", r#type: .Str, required: true },
+            ToolField { name: "kind", r#type: .Str, required: false },
+            ToolField { name: "context", r#type: .Str, required: false },
+        ])
+    } else if name == "recall" {
+        // Gated tool: advertised only when `memory_enabled`, but always a
+        // known dispatch name. Validation delegates to
+        // recall_validate_arguments (the query must also be non-empty, which
+        // ToolField cannot express); this entry exists for registry
+        // membership and suggestions.
+        .Some([
+            ToolField { name: "query", r#type: .Str, required: true, description: "Search query over long-term memory" },
+            ToolField { name: "limit", r#type: .Int, required: false, description: "Maximum memories to return" },
+        ])
+    } else if name == "memory_edit" {
+        // Gated tool: advertised only when `memory_enabled`, but always a
+        // known dispatch name. Validation delegates to
+        // memory_edit_validate_arguments (the op enum and the
+        // update-needs-content-or-importance rule are not expressible as
+        // ToolFields); the wire schema is hand-built below.
+        .Some([
+            ToolField { name: "op", r#type: .Str, required: true },
+            ToolField { name: "id", r#type: .Str, required: true },
+            ToolField { name: "content", r#type: .Str, required: false },
+            ToolField { name: "importance", r#type: .Number, required: false },
+            ToolField { name: "replacement_id", r#type: .Str, required: false },
+        ])
+    } else if name == "reflect" {
+        // Gated tool: advertised only when `memory_enabled`, but always a
+        // known dispatch name. Validation delegates to
+        // reflect_validate_arguments; this entry exists for registry
+        // membership and suggestions.
+        .Some([
+            ToolField { name: "query", r#type: .Str, required: true },
+            ToolField { name: "context", r#type: .Str, required: false },
+        ])
+    } else if name == "learn" {
+        // Gated tool: advertised only when `memory_enabled`, but always a
+        // known dispatch name. Validation delegates to
+        // learn_validate_arguments (the unsupported skill/scope payloads are
+        // refused there); this entry exists for registry membership and
+        // suggestions.
+        .Some([
+            ToolField { name: "memory", r#type: .Str, required: true },
+            ToolField { name: "context", r#type: .Str, required: false },
+        ])
+    } else if name == "ast_edit" {
+        // Gated tool: advertised only when `ast_edit_enabled`, but always a
+        // known dispatch name. Validation delegates to
+        // ast_edit_validate_arguments and the wire schema comes from
+        // ast_edit_tool_parameters() (the `ops`/`paths` arrays ToolField
+        // cannot express); this entry exists for registry membership and
+        // tool-name suggestions.
+        .Some([
+            ToolField { name: "ops", r#type: .Str, required: true, advertised: false },
+        ])
+    } else if name == "manage_skill" {
+        // Gated tool: advertised only when `manage_skill_enabled`, but always
+        // a known dispatch name. Validation delegates to
+        // manage_skill_validate_arguments and the wire schema comes from
+        // manage_skill_tool_parameters(); this entry exists for registry
+        // membership and suggestions.
+        .Some([
+            ToolField { name: "action", r#type: .Str, required: true, advertised: false },
+        ])
+    } else if name == "context_notes" {
+        // Gated tool: advertised only when `context_management_enabled`, but
+        // always a known dispatch name. Validation delegates to
+        // context_notes_validate_arguments and the wire schema comes from
+        // context_notes_tool_parameters(); this entry exists for registry
+        // membership and suggestions.
+        .Some([
+            ToolField { name: "text", r#type: .Str, required: false, advertised: false },
+        ])
+    } else if name == "new_context" {
+        // Gated tool: advertised only when `context_management_enabled`, but
+        // always a known dispatch name. Validation delegates to
+        // new_context_validate_arguments; this entry exists for registry
+        // membership and suggestions.
+        .Some([])
+    } else if name == "goal" {
+        .Some([
+            ToolField { name: "op", r#type: .Str, required: true },
+            ToolField { name: "objective", r#type: .Str, required: false },
+            ToolField { name: "token_budget", r#type: .Int, required: false },
+        ])
+    } else if name == "checkpoint" {
+        // Gated tool: advertised only when `checkpoint_enabled`, but always a
+        // known dispatch name. Validation delegates to
+        // checkpoint_validate_arguments (goal must be a non-blank string,
+        // which ToolField cannot express) and the wire schema comes from
+        // checkpoint_tool_parameters(); this entry exists for registry
+        // membership and suggestions.
+        .Some([
+            ToolField { name: "goal", r#type: .Str, required: true },
+        ])
+    } else if name == "rewind" {
+        // Gated tool: advertised only when `checkpoint_enabled` (checkpoint
+        // and rewind share one knob), but always a known dispatch name.
+        // Validation delegates to rewind_validate_arguments (report must be a
+        // non-blank string); this entry exists for registry membership and
+        // suggestions.
+        .Some([
+            ToolField { name: "report", r#type: .Str, required: true },
+        ])
+    } else {
+        .None
+    }
+}
+
+/// Declared fields for the active edit mode. Sloppy, hashline and apply_patch
+/// advertise a single `input` script; legacy replace keeps its path/old/new fields.
+priv fn tool_fields_for(name: str, edit_mode: str) -> Option<Vec<ToolField>> {
+    if name == ADVERTISED_TOOL_NAMES[4] && (edit_mode == "sloppy" || edit_mode == "hashline" || edit_mode == "apply_patch") {
+        let description = if edit_mode == "hashline" {
+            "Edit script: one [path#TAG] header per file, then PUT/CUT line operations"
+        } else if edit_mode == "apply_patch" {
+            "Codex patch: *** Begin Patch, one or more *** Add File / *** Update File / *** Delete File sections, and *** End Patch"
+        } else {
+            "Edit script: @@:open <path> opens a file; @@:find starts anchor lines, then @@:rep (replace one match), @@:repn (replace all), @@:before or @@:after (insert around the anchor)"
+        };
+        .Some([
+            ToolField { name: "input", r#type: .Str, required: true, description },
+        ])
+    } else {
+        tool_fields(name)
+    }
+}
+
+/// Resolve a provider-written tool name to its canonical registry name: case is
+/// normalized and legacy/Claude Code aliases are mapped (`search` -> `grep`,
+/// `Agent` -> `task`, `TodoWrite` -> `todo`, ...). Names that are neither canonical
+/// nor aliased are returned unchanged, so the dispatcher can report them unknown.
+pub fn resolve_tool_name(name: str) -> str {
+    normalize_claude_code_tool_name(name)
+}
+
+/// True when `name` names a tool with a declared schema, after
+/// {@link resolve_tool_name} canonicalization (case and aliases included).
+pub fn is_known_tool(name: str) -> bool {
+    tool_fields(resolve_tool_name(name)) is .Some
+}
+
+/// The web_search wire schema: query/recency/limit/provider, matching
+/// {@link web_search_parse_args}. Hand-built like the todo schema because the
+/// recency and provider enums are not expressible as {@link ToolField}s.
+priv fn web_search_schema_value() -> std.json.Value {
+    let parsed: std.json.Value = try {
+        std.json.Value.parse(r#"{"type":"object","properties":{"query":{"type":"string","description":"Search query"},"recency":{"type":"string","enum":["day","week","month","year"],"description":"Limit to recent results: day, week, month, or year"},"limit":{"type":"integer","description":"Maximum number of results"},"provider":{"type":"string","enum":["searxng","hackernews"],"description":"Force a provider: searxng or hackernews"}},"required":["query"]}"#)?
+    } catch {
+        std.json.Bad { .. } => std.json.Value.Null,
+    }
+    parsed
+}
+
+/// Advertised description of the gated web_search spec.
+priv fn web_search_tool_description() -> str {
+    "Search the web with keyless providers (Hacker News, or a configured SearXNG instance)"
+}
+
+/// The retain wire schema: content/kind/context/tags, matching
+/// {@link retain_validate_arguments}. Hand-built like the web_search schema
+/// because `tags` is an array-of-strings field {@link ToolField} cannot
+/// express.
+priv fn retain_schema_value() -> std.json.Value {
+    let parsed: std.json.Value = try {
+        std.json.Value.parse(r#"{"type":"object","properties":{"content":{"type":"string","description":"Fact or lesson to store"},"kind":{"type":"string","description":"Memory kind, e.g. note or lesson"},"context":{"type":"string","description":"Where the memory applies"},"tags":{"type":"array","items":{"type":"string"},"description":"Keywords for retrieval"}},"required":["content"]}"#)?
+    } catch {
+        std.json.Bad { .. } => std.json.Value.Null,
+    }
+    parsed
+}
+
+/// The memory_edit wire schema: op/id/content/importance/replacement_id,
+/// matching {@link memory_edit_validate_arguments}. Hand-built like the
+/// web_search schema because the op enum is not expressible as ToolFields.
+priv fn memory_edit_schema_value() -> std.json.Value {
+    let parsed: std.json.Value = try {
+        std.json.Value.parse(r#"{"type":"object","properties":{"op":{"type":"string","enum":["update","forget","invalidate"],"description":"update, forget, or invalidate a memory"},"id":{"type":"string","description":"Memory id"},"content":{"type":"string","description":"New content (for update)"},"importance":{"type":"number","description":"Relevance 0-1 (for update)"},"replacement_id":{"type":"string","description":"Memory that replaces an invalidated one"}},"required":["op","id"]}"#)?
+    } catch {
+        std.json.Bad { .. } => std.json.Value.Null,
+    }
+    parsed
+}
+
+/// The reflect wire schema: query/context, matching
+/// {@link reflect_validate_arguments}.
+priv fn reflect_schema_value() -> std.json.Value {
+    let parsed: std.json.Value = try {
+        std.json.Value.parse(r#"{"type":"object","properties":{"query":{"type":"string","description":"Question to answer from long-term memory"},"context":{"type":"string","description":"Additional context for the synthesis"}},"required":["query"]}"#)?
+    } catch {
+        std.json.Bad { .. } => std.json.Value.Null,
+    }
+    parsed
+}
+
+/// The learn wire schema: memory/context, matching
+/// {@link learn_validate_arguments}.
+priv fn learn_schema_value() -> std.json.Value {
+    let parsed: std.json.Value = try {
+        std.json.Value.parse(r#"{"type":"object","properties":{"memory":{"type":"string","description":"Lesson or fact to capture"},"context":{"type":"string","description":"Where the lesson applies"}},"required":["memory"]}"#)?
+    } catch {
+        std.json.Bad { .. } => std.json.Value.Null,
+    }
+    parsed
+}
+
+/// Advertised descriptions of the gated memory specs (OMP parity: retain
+/// stores long-term facts, recall searches them, memory_edit updates/forgets/
+/// invalidates them by id, reflect blends them into an answer, learn captures
+/// a reusable lesson).
+priv fn retain_tool_description() -> str {
+    "Store important facts in long-term memory for later recall"
+}
+
+priv fn recall_tool_description() -> str {
+    "Search long-term memory for relevant prior context"
+}
+
+priv fn memory_edit_tool_description() -> str {
+    "Update, forget, or invalidate stored memories by id"
+}
+
+priv fn reflect_tool_description() -> str {
+    "Synthesize an answer from long-term memory"
+}
+
+priv fn learn_tool_description() -> str {
+    "Capture a reusable lesson in long-term memory"
+}
+
+priv fn todo_schema_value() -> std.json.Value {
+    let parsed: std.json.Value = try {
+        std.json.Value.parse(r#"{"type":"object","properties":{"op":{"type":"string","enum":["init","start","done","rm","drop","append","view"],"description":"Todo operation: init, start, done, rm, drop, append, or view"},"list":{"type":"array","items":{"type":"object","properties":{"phase":{"type":"string"},"items":{"type":"array","items":{"type":"string"},"minItems":1}},"required":["phase","items"]},"description":"Phases with their items (for init/append)"},"task":{"anyOf":[{"type":"string"},{"type":"array","items":{"type":"string"}}],"description":"Task name, or a list of names"},"phase":{"type":"string","description":"Phase name within a task"},"items":{"type":"array","items":{"type":"string"},"description":"Item strings"}},"required":["op"]}"#)?
+    } catch {
+        std.json.Bad { .. } => std.json.Value.Null,
+    }
+    parsed
+}
+
+priv fn edit_patch_schema_value() -> std.json.Value {
+    let parsed: std.json.Value = try {
+        std.json.Value.parse(r#"{"type":"object","properties":{"path":{"type":"string","description":"Target file path"},"edits":{"type":"array","items":{"type":"object","properties":{"op":{"type":"string","enum":["create","delete","update"]},"rename":{"type":"string"},"diff":{"type":"string"}}},"description":"Atomic edit plan entries"}},"required":["path","edits"]}"#)?
+    } catch {
+        std.json.Bad { .. } => std.json.Value.Null,
+    }
+    parsed
+}
+
+/// Task accepts either the flat single-prompt shape or the batch shape
+/// (`context` + `tasks[]`). Both are described together so the model can pick
+/// the right shape without changing the stable base tool list.
+priv fn task_schema_value() -> std.json.Value {
+    let parsed: std.json.Value = try {
+        std.json.Value.parse(r#"{"type":"object","properties":{"prompt":{"type":"string","description":"Complete, self-contained instructions for one subagent"},"task":{"type":"string","description":"Alias for prompt"},"name":{"type":"string","description":"Short task label"},"description":{"type":"string","description":"Short label describing the task"},"model":{"type":"string","description":"Model override for the subagent"},"profile":{"type":"string","description":"Task profile or named agent to run"},"agent":{"type":"string","description":"Alias for profile"},"background":{"type":"boolean","description":"Run in the background; collect results later with wait"},"async":{"type":"boolean","description":"Alias for background"},"merge":{"type":["string","array"],"description":"Merge completed isolated tasks back into the lead's branch: \"all\" or a list of task ids"},"context":{"type":"string","description":"Shared background prepended to every task in a batch: goal, constraints, and shared contract"},"tasks":{"type":"array","minItems":1,"maxItems":16,"description":"Independent tasks, reported in request order","items":{"type":"object","properties":{"task":{"type":"string","description":"Complete, self-contained instructions for this task"},"prompt":{"type":"string","description":"Alias for task"},"name":{"type":"string","description":"Label for this task in the batch report"},"description":{"type":"string"},"model":{"type":"string"},"profile":{"type":"string"},"agent":{"type":"string","description":"Alias for profile"},"background":{"type":"boolean"},"async":{"type":"boolean","description":"Alias for background"}},"anyOf":[{"required":["task"]},{"required":["prompt"]}]}}},"anyOf":[{"required":["prompt"]},{"required":["task"]},{"required":["tasks"]},{"required":["merge"]}]}"#)?
+    } catch {
+        std.json.Bad { .. } => std.json.Value.Null,
+    }
+    parsed
+}
+
+/// Bash exposes a nested `ready` object for named service readiness in
+/// addition to the flat declared fields, so its wire schema is hand-built.
+priv fn bash_tool_parameters() -> std.json.Value {
+    let parsed: std.json.Value = try {
+        std.json.Value.parse(r#"{"type":"object","properties":{"command":{"type":"string","description":"Shell command to run"},"cwd":{"type":"string","description":"Working directory for the command"},"timeout_ms":{"type":"integer","description":"Legacy deadline in milliseconds. Prefer timeout (seconds); when both are given, timeout wins"},"timeout":{"type":"number","description":"Deadline in seconds, clamped to 1-3600. 0 disables the deadline"},"pty":{"type":"boolean","description":"Run under a pseudo-terminal instead of plain pipes"},"notify":{"type":"string","description":"Regex; matching output lines are sent as notices while the command runs"},"name":{"type":"string","description":"Service name for a long-running process; enables readiness probing and service control"},"ready":{"type":"object","properties":{"log":{"type":"string","description":"Log line pattern that signals readiness"},"port":{"type":"number","description":"Port to probe for readiness"},"host":{"type":"string","description":"Host to probe; defaults to localhost"},"timeout":{"type":"number","description":"Seconds to wait for readiness; 0 uses the default 30s"}}}},"required":["command"]}"#)?
+    } catch {
+        std.json.Bad { .. } => std.json.Value.Null,
+    }
+    parsed
+}
+
+/// Builds the JSON-schema `parameters` value for a tool from its declared fields.
+priv fn tool_schema_for(name: str, edit_mode: str) -> std.json.Value {
+    if name == "bash" {
+        return bash_tool_parameters()
+    }
+    if name == "task" {
+        return task_schema_value()
+    }
+    if name == "goal" {
+        return goal_tool_parameters()
+    }
+    if name == "todo" {
+        return todo_schema_value()
+    }
+    if name == "eval" {
+        return eval_tool_parameters()
+    }
+    if name == "web_search" {
+        return web_search_schema_value()
+    }
+    if name == "github" {
+        return github_tool_parameters()
+    }
+    if name == "gitlab" {
+        return gitlab_tool_parameters()
+    }
+    if name == "ast_grep" {
+        return ast_grep_tool_parameters()
+    }
+    if name == "lsp" {
+        return lsp_tool_parameters()
+    }
+    if name == "debug" {
+        return debug_tool_parameters()
+    }
+    if name == "ask" {
+        return ask_tool_parameters()
+    }
+    if name == "retain" {
+        return retain_schema_value()
+    }
+    if name == "memory_edit" {
+        return memory_edit_schema_value()
+    }
+    if name == "reflect" {
+        return reflect_schema_value()
+    }
+    if name == "learn" {
+        return learn_schema_value()
+    }
+    if name == "ast_edit" {
+        return ast_edit_tool_parameters()
+    }
+    if name == "manage_skill" {
+        return manage_skill_tool_parameters()
+    }
+    if name == "context_notes" {
+        return context_notes_tool_parameters()
+    }
+    if name == "new_context" {
+        return new_context_tool_parameters()
+    }
+    if name == "checkpoint" {
+        return checkpoint_tool_parameters()
+    }
+    if name == "rewind" {
+        return rewind_tool_parameters()
+    }
+    if name == "edit" && edit_mode == "patch" {
+        return edit_patch_schema_value()
+    }
+    let fields = tool_fields_for(name, edit_mode) ?? []
+    let properties = std.json.object()
+    for field in fields {
+        if field.advertised {
+            let property = std.json.object()
+            if field.nullable {
+                let types = std.buf.new<std.json.Value>()
+                types.push(.Str { value: field_type_name(field.r#type) })
+                types.push(.Str { value: "null" })
+                property.push("type", .List { items: types })
+            } else {
+                property.push("type", .Str { value: field_type_name(field.r#type) })
+            }
+            if !field.description.is_empty() {
+                property.push("description", .Str { value: field.description.clone() })
+            }
+            properties.push(field.name, std.json.ObjectBuilder.finish(property))
+        }
+    }
+    let required = std.buf.new<std.json.Value>()
+    for field in fields {
+        if field.advertised && field.required {
+            required.push(.Str { value: field.name.clone() })
+        }
+    }
+    let root = std.json.object()
+    root.push("type", .Str { value: "object" })
+    root.push("properties", std.json.ObjectBuilder.finish(properties))
+    root.push("required", .List { items: required })
+    std.json.ObjectBuilder.finish(root)
+}
+
+/// The `fails` row stays for callers that propagate it with `?`; schemas are now
+/// built from declared fields and cannot fail.
+priv fn build_default_tool_specs_for(edit_mode: str) -> Vec<ToolSpec> {
+    let specs = []
+    specs.push(ToolSpec {
+        name: ADVERTISED_TOOL_NAMES[0].clone(),
+        description: "Execute a shell command with bounded output; timeout is in seconds, timeout_ms is legacy milliseconds",
+        parameters: tool_schema_for(ADVERTISED_TOOL_NAMES[0], edit_mode.clone()),
+    })
+    specs.push(ToolSpec {
+        name: ADVERTISED_TOOL_NAMES[1].clone(),
+        description: "Read a file or list a directory with bounded output; line selectors bound the range",
+        parameters: tool_schema_for(ADVERTISED_TOOL_NAMES[1], edit_mode.clone()),
+    })
+    specs.push(ToolSpec {
+        name: ADVERTISED_TOOL_NAMES[2].clone(),
+        description: "Atomically write a UTF-8 file",
+        parameters: tool_schema_for(ADVERTISED_TOOL_NAMES[2], edit_mode.clone()),
+    })
+    specs.push(ToolSpec {
+        name: ADVERTISED_TOOL_NAMES[3].clone(),
+        description: "Search files with regular expressions (legacy alias of grep)",
+        parameters: tool_schema_for(ADVERTISED_TOOL_NAMES[3], edit_mode.clone()),
+    })
+    let edit_description = if edit_mode == "sloppy" {
+        "Preferred file-editing tool. Sloppy script: @@:open <path>, @@:find + anchor lines, then @@:rep (replace one), @@:repn (replace all), @@:before/@@:after (insert)"
+    } else if edit_mode == "hashline" {
+        "Preferred file-editing tool. Hashline script: one [path#TAG] header per file, then PUT/CUT line operations"
+    } else if edit_mode == "patch" {
+        "Edit one file with an atomic edits array: create/delete/update with unified diff hunks and optional rename"
+    } else {
+        "Replace text in a file; read it first. old_string must match uniquely unless replace_all is set"
+    }
+    specs.push(ToolSpec {
+        name: ADVERTISED_TOOL_NAMES[4].clone(),
+        description: edit_description,
+        parameters: tool_schema_for(ADVERTISED_TOOL_NAMES[4], edit_mode.clone()),
+    })
+    specs.push(ToolSpec {
+        name: ADVERTISED_TOOL_NAMES[5].clone(),
+        description: "Find files and directories with bounded glob traversal; prefer it over shell find/ls",
+        parameters: tool_schema_for(ADVERTISED_TOOL_NAMES[5], edit_mode.clone()),
+    })
+    specs.push(ToolSpec {
+        name: ADVERTISED_TOOL_NAMES[6].clone(),
+        description: "Search file contents with ripgrep-backed regular expressions and bounded pagination",
+        parameters: tool_schema_for(ADVERTISED_TOOL_NAMES[6], edit_mode.clone()),
+    })
+    specs.push(ToolSpec {
+        name: ADVERTISED_TOOL_NAMES[7].clone(),
+        description: "Write a structured todo list to track progress within a session",
+        parameters: tool_schema_for(ADVERTISED_TOOL_NAMES[7], edit_mode.clone()),
+    })
+    specs.push(ToolSpec {
+        name: ADVERTISED_TOOL_NAMES[8].clone(),
+        description: "Run one subagent on a prompt, or a batch of subagents (context + tasks[]), in the foreground or background",
+        parameters: tool_schema_for(ADVERTISED_TOOL_NAMES[8], edit_mode.clone()),
+    })
+    specs.push(ToolSpec {
+        name: ADVERTISED_TOOL_NAMES[9].clone(),
+        description: "Collect output from background subagents started by the task tool",
+        parameters: tool_schema_for(ADVERTISED_TOOL_NAMES[9], edit_mode.clone()),
+    })
+    specs.push(ToolSpec {
+        name: ADVERTISED_TOOL_NAMES[10].clone(),
+        description: eval_tool_description(),
+        parameters: tool_schema_for(ADVERTISED_TOOL_NAMES[10], edit_mode),
+    })
+    specs
+}
+
+/// Legacy schema API; construction itself is non-failing.
+pub fn default_tool_specs() -> Vec<ToolSpec> fails { std.json.Bad } {
+    build_default_tool_specs_for("replace")
+}
+
+/// True when configured tool allow/deny lists permit `name`. Both lists use
+/// canonical tool names (aliases like `search` normalize to `grep`); an empty
+/// allowlist permits all tools, and the denylist always wins. MCP names
+/// (`mcp__...`) are matched verbatim.
+pub fn tool_lists_allow(enabled: Vec<str>, disabled: Vec<str>, name: str) -> bool {
+    let is_mcp = name.starts_with("mcp__")
+    let canon = if is_mcp { name.clone() } else { resolve_tool_name(name.clone()) }
+    let i = 0u64
+    while i < disabled.len() {
+        let item = disabled[i].clone()
+        let item_canon = if is_mcp { item.clone() } else { resolve_tool_name(item.clone()) }
+        if item_canon == canon {
+            return false
+        }
+        i += 1u64
+    }
+    if enabled.len() == 0u64 {
+        return true
+    }
+    let j = 0u64
+    while j < enabled.len() {
+        let item = enabled[j].clone()
+        let item_canon = if is_mcp { item.clone() } else { resolve_tool_name(item.clone()) }
+        if item_canon == canon {
+            return true
+        }
+        j += 1u64
+    }
+    false
+}
+
+/// Tool schemas for the configured edit mode. Gated tools (`ask`,
+/// `web_search`, `github`, `gitlab`, `ast_grep`, `ast_edit`, `lsp`, the
+/// memory family `retain` + `recall` + `memory_edit` + `reflect` + `learn`,
+/// `manage_skill`, `context_notes` + `new_context`, and `checkpoint` +
+/// `rewind`) are advertised only when their config knob is enabled, and they
+/// append after the stable base
+/// list so toggling one cannot shift the cached request prefix of the base
+/// tools. A disabled gate still resolves at dispatch (the names stay known)
+/// and answers with an explicit disabled error rather than a silent
+/// not-found.
+pub fn default_tool_specs_for(config: Config) -> Vec<ToolSpec> fails { std.json.Bad } {
+    let specs = build_default_tool_specs_for(config.edit_mode)
+    if config.jobs_enabled {
+        specs.push(ToolSpec {
+            name: "jobs",
+            description: "List, collect, or cancel owner-visible background jobs",
+            parameters: tool_schema_for("jobs", config.edit_mode.clone()),
+        })
+    }
+    if config.ask_enabled {
+        specs.push(ToolSpec {
+            name: "ask",
+            description: ask_tool_description(),
+            parameters: tool_schema_for("ask", config.edit_mode.clone()),
+        })
+    }
+    if config.web_search_enabled {
+        specs.push(ToolSpec {
+            name: "web_search",
+            description: web_search_tool_description(),
+            parameters: tool_schema_for("web_search", config.edit_mode.clone()),
+        })
+    }
+    if config.github_enabled {
+        specs.push(ToolSpec {
+            name: "github",
+            description: github_tool_description(),
+            parameters: tool_schema_for("github", config.edit_mode.clone()),
+        })
+    }
+    if config.gitlab_enabled {
+        specs.push(ToolSpec {
+            name: "gitlab",
+            description: gitlab_tool_description(),
+            parameters: tool_schema_for("gitlab", config.edit_mode.clone()),
+        })
+    }
+    if config.ast_grep_enabled {
+        specs.push(ToolSpec {
+            name: "ast_grep",
+            description: ast_grep_tool_description(),
+            parameters: tool_schema_for("ast_grep", config.edit_mode.clone()),
+        })
+    }
+    if config.lsp_enabled {
+        specs.push(ToolSpec {
+            name: "lsp",
+            description: lsp_tool_description(),
+            parameters: tool_schema_for("lsp", config.edit_mode.clone()),
+        })
+    }
+    if config.memory_enabled {
+        specs.push(ToolSpec {
+            name: "retain",
+            description: retain_tool_description(),
+            parameters: tool_schema_for("retain", config.edit_mode.clone()),
+        })
+        specs.push(ToolSpec {
+            name: "recall",
+            description: recall_tool_description(),
+            parameters: tool_schema_for("recall", config.edit_mode.clone()),
+        })
+        specs.push(ToolSpec {
+            name: "memory_edit",
+            description: memory_edit_tool_description(),
+            parameters: tool_schema_for("memory_edit", config.edit_mode.clone()),
+        })
+        specs.push(ToolSpec {
+            name: "reflect",
+            description: reflect_tool_description(),
+            parameters: tool_schema_for("reflect", config.edit_mode.clone()),
+        })
+        specs.push(ToolSpec {
+            name: "learn",
+            description: learn_tool_description(),
+            parameters: tool_schema_for("learn", config.edit_mode.clone()),
+        })
+    }
+    if config.ast_edit_enabled {
+        specs.push(ToolSpec {
+            name: "ast_edit",
+            description: ast_edit_tool_description(),
+            parameters: tool_schema_for("ast_edit", config.edit_mode.clone()),
+        })
+    }
+    if config.manage_skill_enabled {
+        specs.push(ToolSpec {
+            name: "manage_skill",
+            description: manage_skill_tool_description(),
+            parameters: tool_schema_for("manage_skill", config.edit_mode.clone()),
+        })
+    }
+    if config.context_management_enabled {
+        specs.push(ToolSpec {
+            name: "context_notes",
+            description: context_notes_tool_description(),
+            parameters: tool_schema_for("context_notes", config.edit_mode.clone()),
+        })
+        specs.push(ToolSpec {
+            name: "new_context",
+            description: new_context_tool_description(),
+            parameters: tool_schema_for("new_context", config.edit_mode.clone()),
+        })
+    }
+    if config.checkpoint_enabled {
+        specs.push(ToolSpec {
+            name: "checkpoint",
+            description: checkpoint_tool_description(),
+            parameters: tool_schema_for("checkpoint", config.edit_mode.clone()),
+        })
+        specs.push(ToolSpec {
+            name: "rewind",
+            description: rewind_tool_description(),
+            parameters: tool_schema_for("rewind", config.edit_mode.clone()),
+        })
+    }
+    if config.debug_enabled {
+        specs.push(ToolSpec {
+            name: "debug",
+            description: debug_tool_description(),
+            parameters: tool_schema_for("debug", config.edit_mode.clone()),
+        })
+    }
+    // User-defined custom tools append last, after every gated spec: an
+    // empty `custom_tools` list leaves the advertised set byte-for-byte
+    // unchanged, and toggling a custom tool can never shift the cached
+    // request prefix of the built-in or gated specs. Invalid or disabled
+    // defs are never advertised.
+    for def in config.custom_tools {
+        if custom_tool_advertised(def) {
+            specs.push(ToolSpec {
+                name: def.name.clone(),
+                description: def.description.clone(),
+                parameters: custom_tool_schema(def),
+            })
+        }
+    }
+    let enabled = config.tools_enabled.clone()
+    let disabled = config.tools_disabled.clone()
+    if enabled.len() == 0u64 && disabled.len() == 0u64 {
+        return specs
+    }
+    let filtered: Vec<ToolSpec> = []
+    for spec in specs {
+        if tool_lists_allow(enabled.clone(), disabled.clone(), spec.name.clone()) {
+            filtered.push(spec.clone())
+        }
+    }
+    filtered
+}
+
+/// Parses raw tool-call arguments for dispatch. Blank or whitespace-only text is
+/// an empty object (reference behavior for zero-argument calls); malformed JSON
+/// gets one repair pass for raw controls/invalid string escapes before failing.
+pub fn parse_tool_arguments(arguments: str) -> Option<std.json.Value> {
+    if std.text.trim_matches(arguments, " \t\n\r").len() == 0 {
+        return .Some(std.json.ObjectBuilder.finish(std.json.object()))
+    }
+    try { .Some(std.json.Value.parse(arguments)?) } catch { std.json.Bad { .. } => {
+        try { .Some(std.json.Value.parse(repair_json(arguments))?) } catch { std.json.Bad { .. } => .None }
+    }}
+}
+
+/// Checks one present field value against its declared type; integers must be
+/// non-negative. .Some(message) names the specific failure.
+priv fn validate_field_value(field: ToolField, value: view std.json.Value) -> Option<str> {
+    if value.is_null() && field.nullable {
+        return .None
+    }
+    match field.r#type {
+        .Str => {
+            if value.is_str() {
+                .None
+            } else {
+                .Some("argument '${field.name}' must be a string")
+            }
+        },
+        .Bool => {
+            if value.is_bool() {
+                .None
+            } else {
+                .Some("argument '${field.name}' must be a boolean")
+            }
+        },
+        .Int => {
+            if !value.is_number() {
+                .Some("argument '${field.name}' must be an integer")
+            } else if value.as_u64() is .Some(_) {
+                .None
+            } else {
+                match value.as_i64() {
+                    .Some(number) if number < 0 => .Some("argument '${field.name}' must not be negative"),
+                    _ => .Some("argument '${field.name}' must be a non-negative integer"),
+                }
+            }
+        },
+        .Number => {
+            if !value.is_number() {
+                .Some("argument '${field.name}' must be a number")
+            } else if value.as_f64() is .Some(number) {
+                if number < 0.0 {
+                    .Some("argument '${field.name}' must not be negative")
+                } else {
+                    .None
+                }
+            } else {
+                .Some("argument '${field.name}' must be a finite number")
+            }
+        },
+    }
+}
+
+/// Validates parsed tool arguments against the tool's declared schema: the root
+/// must be an object, required fields must be present, and each present field
+/// must match its declared type. The name is canonicalized first via
+/// {@link resolve_tool_name}, so case variants and aliases validate against the
+/// target tool's schema. .Some(message) is the specific failure; .None
+/// means valid (unknown tools have no schema and are reported by the dispatcher).
+/// Validates the optional nested `ready` service readiness object.
+priv fn validate_bash_ready(ready: view std.json.Value) -> Option<str> {
+    if !ready.is_object() {
+        return .Some("argument 'ready' must be an object")
+    }
+    if ready.get_view("log") is .Some(log) {
+        if !log.is_str() {
+            return .Some("argument 'ready.log' must be a string")
+        }
+    }
+    if ready.get_view("port") is .Some(port) {
+        if !port.is_number() {
+            return .Some("argument 'ready.port' must be a number")
+        }
+        let value = port.as_f64() ?? 0.0
+        let rounded = std.f64.round(value)
+        if value != rounded || value < 0.0 || value > 65_535.0 {
+            return .Some("ready.port must be an integer from 1 to 65535")
+        }
+    }
+    if ready.get_view("host") is .Some(host) {
+        if !host.is_str() {
+            return .Some("argument 'ready.host' must be a string")
+        }
+    }
+    if ready.get_view("timeout") is .Some(timeout) {
+        if timeout.as_f64() is .None {
+            return .Some("argument 'ready.timeout' must be a number")
+        }
+        if !timeout.is_number() {
+            return .Some("argument 'ready.timeout' must be a number")
+        }
+    }
+    .None
+}
+
+pub fn validate_tool_arguments(name: str, arguments: view std.json.Value) -> Option<str> {
+    let resolved = resolve_tool_name(name)
+    let .Some(fields) = tool_fields(resolved) else {
+        return .None
+    }
+    if resolved == "todo" {
+        return todo_validate_arguments(arguments)
+    }
+    if resolved == "web_search" {
+        return web_search_validate_args(arguments)
+    }
+    if resolved == "github" {
+        return github_validate_arguments(arguments)
+    }
+    if resolved == "gitlab" {
+        return gitlab_validate_arguments(arguments)
+    }
+    if resolved == "ast_grep" {
+        return ast_grep_validate_arguments(arguments)
+    }
+    if resolved == "lsp" {
+        return lsp_validate_arguments(arguments)
+    }
+    if resolved == "debug" {
+        return debug_validate_arguments(arguments)
+    }
+    if resolved == "ask" {
+        return ask_validate_arguments(arguments)
+    }
+    if resolved == "retain" {
+        return retain_validate_arguments(arguments)
+    }
+    if resolved == "recall" {
+        return recall_validate_arguments(arguments)
+    }
+    if resolved == "memory_edit" {
+        return memory_edit_validate_arguments(arguments)
+    }
+    if resolved == "reflect" {
+        return reflect_validate_arguments(arguments)
+    }
+    if resolved == "learn" {
+        return learn_validate_arguments(arguments)
+    }
+    if resolved == "ast_edit" {
+        return ast_edit_validate_arguments(arguments)
+    }
+    if resolved == "manage_skill" {
+        return manage_skill_validate_arguments(arguments)
+    }
+    if resolved == "context_notes" {
+        return context_notes_validate_arguments(arguments)
+    }
+    if resolved == "new_context" {
+        return new_context_validate_arguments(arguments)
+    }
+    if resolved == "goal" {
+        return goal_validate_arguments(arguments)
+    }
+    if resolved == "checkpoint" {
+        return checkpoint_validate_arguments(arguments)
+    }
+    if resolved == "rewind" {
+        return rewind_validate_arguments(arguments)
+    }
+    if !arguments.is_object() {
+        return .Some("tool arguments must be a JSON object")
+    }
+    if resolved == "edit" {
+        let input = arguments.get_view("input")
+        if input is .Some(value) {
+            if value.is_str() {
+                return .None
+            }
+            return .Some("argument 'input' must be a string")
+        }
+        if arguments.get_view("edits") is .Some(_) {
+            match parse_edit_patch_args(arguments) {
+                .Ok(_) => return .None,
+                .Err(message) => return .Some(message),
+            }
+        }
+    }
+    if resolved == "bash" {
+        if arguments.get_view("ready") is .Some(ready) {
+            if validate_bash_ready(ready) is .Some(message) {
+                return .Some(message)
+            }
+        }
+    }
+    if resolved == "task" {
+        return match parse_task_request(arguments) {
+            .Ok(_) => .None,
+            .Err(message) => .Some(message),
+        }
+    }
+    for field in fields {
+        let present = arguments.get_view(field.name)
+        if present is .None {
+            if field.required {
+                return .Some("missing required argument: ${field.name}")
+            }
+        } else if present is .Some(value) {
+            if validate_field_value(field, value) is .Some(message) {
+                return .Some(message)
+            }
+        }
+    }
+    .None
+}
+
+pub fn ProviderResponse.into_message(move response: ProviderResponse) -> Option<Message> {
+    if response.choices.len() == 0 {
+        return .None
+    }
+    let message = response.choices[0].message.clone()
+    let calls = []
+    for call in message.tool_calls {
+        calls.push(ToolCall {
+            id: call.id.clone(),
+            name: call.function.name.clone(),
+            arguments: call.function.arguments.clone(),
+        })
+    }
+    .Some(Message {
+        role: "assistant",
+        content: message.content ?? "",
+        tool_calls: calls,
+        tool_call_id: .None,
+    })
+}
+
+test "request conversion skips persisted error placeholders and empty assistants" {
+    let conversation = Conversation.new("system", 4)
+    conversation.append_user("hello")
+    conversation.append_assistant(Message {
+        role: "assistant",
+        content: "",
+        tool_calls: [],
+        tool_call_id: .None,
+        stop_reason: .Some("error"),
+        error_message: .Some("HTTP 400"),
+    })
+    conversation.append_user("hello again")
+    conversation.append_assistant(Message {
+        role: "assistant",
+        content: "",
+        tool_calls: [],
+        tool_call_id: .None,
+    })
+    conversation.append_assistant(Message {
+        role: "assistant",
+        content: "ready",
+        tool_calls: [],
+        tool_call_id: .None,
+    })
+    let request = build_request(conversation, Config { model: "local", ..Config.default() }, [], false)?
+    assert request.messages.len() == 4
+    assert request.messages[0].role == "system"
+    assert request.messages[1].role == "user"
+    assert request.messages[1].content == "hello"
+    assert request.messages[2].role == "user"
+    assert request.messages[2].content == "hello again"
+    assert request.messages[3].role == "assistant"
+    assert request.messages[3].content == "ready"
+}
+
+test "request conversion preserves roles, tool correlation, and JSON arguments" {
+    let conversation = Conversation.new("system", 4)
+    conversation.append_user("hello")
+    conversation.append_assistant(Message {
+        role: "assistant",
+        content: "",
+        tool_calls: [ToolCall { id: "c1", name: "read", arguments: "{\"path\":\"README.md\"}" }],
+        tool_call_id: .None,
+    })
+    let spec = ToolSpec {
+        name: "read",
+        description: "read a file",
+        parameters: std.json.Value.parse("{\"type\":\"object\"}")?,
+    }
+    let request = build_request(conversation, Config { model: "test-model", ..Config.default() }, [spec], true)?
+    assert request.stream
+    assert request.messages.len() == 3
+    assert request.messages[0].role == "system"
+    assert request.messages[2].tool_calls[0].id == "c1"
+    assert request.messages[2].tool_calls[0].function.arguments == "{\"path\":\"README.md\"}"
+    assert request.tools.len() == 1
+    let encoded = std.json.encode(request)
+    assert encoded.contains("\"type\":\"function\"")
+    assert encoded.contains(r#""arguments":"{\"path\":\"README.md\"}""#)
+    assert encoded.contains("\"stream_options\":{\"include_usage\":true}")
+}
+
+test "nonstreaming response becomes an assistant message" {
+    let response: ProviderResponse = std.json.decode(r#"{"choices":[{"message":{"role":"assistant","content":"hello","tool_calls":[{"id":"c1","function":{"name":"read","arguments":"{}"}}]}}]}"#)?
+    let message = response.into_message()
+    assert message is .Some
+    if message is .Some(value) {
+        assert value.content == "hello"
+        assert value.tool_calls.len() == 1
+        assert value.tool_calls[0].id == "c1"
+    }
+}
+
+test "default tool specs cover the executable tool registry" {
+    let specs = default_tool_specs()?
+    assert specs.len() == 11
+    assert specs[0].name == "bash"
+    assert specs[1].name == "read"
+    assert specs[2].name == "write"
+    assert specs[3].name == "search"
+    assert specs[4].name == "edit"
+    assert specs[5].name == "glob"
+    assert specs[6].name == "grep"
+    assert specs[7].name == "todo"
+    assert specs[8].name == "task"
+    assert specs[9].name == "wait"
+    assert specs[10].name == "eval"
+    assert specs[10].description.contains("bounded output")
+}
+
+test "declared schemas pin the provider wire format" {
+    let specs = default_tool_specs()?
+    assert std.json.Value.encode(specs[0].parameters) == r#"{"type":"object","properties":{"command":{"type":"string","description":"Shell command to run"},"cwd":{"type":"string","description":"Working directory for the command"},"timeout_ms":{"type":"integer","description":"Legacy deadline in milliseconds. Prefer timeout (seconds); when both are given, timeout wins"},"timeout":{"type":"number","description":"Deadline in seconds, clamped to 1-3600. 0 disables the deadline"},"pty":{"type":"boolean","description":"Run under a pseudo-terminal instead of plain pipes"},"notify":{"type":"string","description":"Regex; matching output lines are sent as notices while the command runs"},"name":{"type":"string","description":"Service name for a long-running process; enables readiness probing and service control"},"ready":{"type":"object","properties":{"log":{"type":"string","description":"Log line pattern that signals readiness"},"port":{"type":"number","description":"Port to probe for readiness"},"host":{"type":"string","description":"Host to probe; defaults to localhost"},"timeout":{"type":"number","description":"Seconds to wait for readiness; 0 uses the default 30s"}}}},"required":["command"]}"#
+    assert std.json.Value.encode(specs[1].parameters) == r#"{"type":"object","properties":{"path":{"type":"string","description":"File path, optionally with a line selector: :N, :N-M, :N+K, :-N, a :M,N,K list, or :raw. A directory path lists its tree"}},"required":["path"]}"#
+    assert std.json.Value.encode(specs[2].parameters) == r#"{"type":"object","properties":{"path":{"type":"string","description":"File path to create or overwrite"},"content":{"type":"string","description":"Complete file content"}},"required":["path","content"]}"#
+    assert std.json.Value.encode(specs[3].parameters) == r#"{"type":"object","properties":{"pattern":{"type":"string","description":"Regular expression to search for"},"path":{"type":"string","description":"File, directory, or glob to search; omitted searches the workspace"}},"required":["pattern"]}"#
+    assert std.json.Value.encode(specs[4].parameters) == r#"{"type":"object","properties":{"path":{"type":"string","description":"File to edit"},"old_string":{"type":"string","description":"Exact text to replace; must be unique unless replace_all is set"},"new_string":{"type":"string","description":"Replacement text"},"replace_all":{"type":"boolean","description":"Replace every occurrence instead of requiring a unique match"}},"required":["path","old_string","new_string"]}"#
+    assert std.json.Value.encode(specs[5].parameters) == r#"{"type":"object","properties":{"path":{"type":"string","description":"Glob pattern or directory to search; omitted searches the workspace root"},"hidden":{"type":"boolean","description":"Include hidden (dot) files and directories (default false)"},"gitignore":{"type":"boolean","description":"Respect .gitignore rules (default true)"},"limit":{"type":"integer","description":"Maximum number of entries to return"}},"required":[]}"#
+    assert std.json.Value.encode(specs[6].parameters) == r#"{"type":"object","properties":{"pattern":{"type":"string","description":"Regular expression to search for (Rust regex syntax, ripgrep engine)"},"path":{"type":"string","description":"File, directory, or glob to search; omitted searches the workspace"},"case":{"type":"boolean","description":"Case-sensitive match (default true)"},"gitignore":{"type":"boolean","description":"Respect .gitignore rules (default true)"},"skip":{"type":["number","null"],"description":"Matches to skip for pagination"}},"required":["pattern"]}"#
+    assert std.json.Value.encode(specs[9].parameters) == r#"{"type":"object","properties":{"timeout_ms":{"type":"integer","description":"Milliseconds to wait for background tasks"}},"required":[]}"#
+}
+
+test "advertised schemas carry parameter documentation and drop the ignored search timeout" {
+    let specs = default_tool_specs()?
+    let bash = std.json.Value.encode(specs[0].parameters)
+    assert bash.contains("\"timeout_ms\":{\"type\":\"integer\",\"description\":\"Legacy deadline in milliseconds")
+    assert bash.contains("\"timeout\":{\"type\":\"number\",\"description\":\"Deadline in seconds")
+    let search = std.json.Value.encode(specs[3].parameters)
+    // The legacy `search` timeout_ms argument is ignored at dispatch, so the
+    // advertised schema must not advertise it.
+    assert !search.contains("timeout_ms")
+    assert search.contains("\"pattern\":{\"type\":\"string\",\"description\"")
+    let sloppy = default_tool_specs_for(Config { edit_mode: "sloppy", ..Config.default() })?
+    let edit = std.json.Value.encode(sloppy[4].parameters)
+    assert edit.contains("@@:find") && edit.contains("@@:rep") && edit.contains("@@:repn")
+    let hashline = default_tool_specs_for(Config { edit_mode: "hashline" })?
+    assert std.json.Value.encode(hashline[4].parameters).contains("[path#TAG]")
+}
+
+test "todo schema advertises operation and nested argument shapes" {
+    let specs = default_tool_specs()?
+    assert std.json.Value.encode(specs[7].parameters) == r#"{"type":"object","properties":{"op":{"type":"string","enum":["init","start","done","rm","drop","append","view"],"description":"Todo operation: init, start, done, rm, drop, append, or view"},"list":{"type":"array","items":{"type":"object","properties":{"phase":{"type":"string"},"items":{"type":"array","items":{"type":"string"},"minItems":1}},"required":["phase","items"]},"description":"Phases with their items (for init/append)"},"task":{"anyOf":[{"type":"string"},{"type":"array","items":{"type":"string"}}],"description":"Task name, or a list of names"},"phase":{"type":"string","description":"Phase name within a task"},"items":{"type":"array","items":{"type":"string"},"description":"Item strings"}},"required":["op"]}"#
+}
+
+test "todo validation accepts inferred ops and rejects invalid shapes" {
+    let inferred: std.json.Value = std.json.Value.parse(r#"{"items":["a"]}"#)?
+    assert validate_tool_arguments("todo", inferred) is .None
+    let bad_op: std.json.Value = std.json.Value.parse(r#"{"op":"nope"}"#)?
+    assert validate_tool_arguments("todo", bad_op) is .Some("Invalid todo arguments: unknown op 'nope'")
+    let not_object: std.json.Value = std.json.Value.parse("[1]")?
+    assert validate_tool_arguments("todo", not_object) is .Some("tool arguments must be a JSON object")
+}
+
+test "sloppy edit schema advertises the input script" {
+    let specs = default_tool_specs_for(Config.default())?
+    assert std.json.Value.encode(specs[4].parameters) == r#"{"type":"object","properties":{"input":{"type":"string","description":"Edit script: @@:open <path> opens a file; @@:find starts anchor lines, then @@:rep (replace one match), @@:repn (replace all), @@:before or @@:after (insert around the anchor)"}},"required":["input"]}"#
+}
+
+test "hashline edit schema advertises the input script" {
+    let specs = default_tool_specs_for(Config { edit_mode: "hashline" })?
+    assert std.json.Value.encode(specs[4].parameters) == r#"{"type":"object","properties":{"input":{"type":"string","description":"Edit script: one [path#TAG] header per file, then PUT/CUT line operations"}},"required":["input"]}"#
+}
+
+test "empty choices are represented without trapping" {
+    let response: ProviderResponse = std.json.decode("{\"choices\":[]}")?
+    assert response.into_message() is .None
+}
+
+test "malformed history arguments become a bounded parse diagnostic" {
+    let conversation = Conversation.new("system", 4)
+    conversation.append_user("hi")
+    conversation.append_assistant(Message {
+        role: "assistant",
+        content: "",
+        tool_calls: [ToolCall { id: "c1", name: "read", arguments: "{\"path\": }" }],
+        tool_call_id: .None,
+    })
+    let request = build_request(conversation, Config { model: "test-model", ..Config.default() }, [], false)?
+    let arguments_text = request.messages[2].tool_calls[0].function.arguments
+    let arguments: std.json.Value = std.json.Value.parse(arguments_text)?
+    assert arguments.is_object()
+    let parse_error = arguments.get_view("__parseError")
+    let raw_json = arguments.get_view("__rawJson")
+    assert parse_error is .Some
+    assert raw_json is .Some
+    if raw_json is .Some(value) {
+        assert (value.as_str() ?? "") == "{\"path\": }"
+    }
+}
+
+test "blank history arguments become a parse diagnostic carrying the raw text" {
+    let conversation = Conversation.new("system", 4)
+    conversation.append_assistant(Message {
+        role: "assistant",
+        content: "",
+        tool_calls: [ToolCall { id: "c1", name: "write", arguments: "   " }],
+        tool_call_id: .None,
+    })
+    let request = build_request(conversation, Config { model: "test-model", ..Config.default() }, [], false)?
+    let arguments_text = request.messages[1].tool_calls[0].function.arguments
+    let arguments: std.json.Value = std.json.Value.parse(arguments_text)?
+    let raw_json = arguments.get_view("__rawJson")
+    assert raw_json is .Some
+    if raw_json is .Some(value) {
+        assert (value.as_str() ?? "") == "   "
+    }
+}
+
+test "valid history arguments are preserved unchanged" {
+    let conversation = Conversation.new("system", 4)
+    conversation.append_assistant(Message {
+        role: "assistant",
+        content: "",
+        tool_calls: [ToolCall { id: "c1", name: "read", arguments: "{\"path\":\"README.md\",\"limit\":2}" }],
+        tool_call_id: .None,
+    })
+    let request = build_request(conversation, Config { model: "test-model", ..Config.default() }, [], false)?
+    let arguments_text = request.messages[1].tool_calls[0].function.arguments
+    let arguments: std.json.Value = std.json.Value.parse(arguments_text)?
+    assert arguments.is_object()
+    assert arguments.get_view("__parseError") is .None
+    assert arguments.get_view("path") is .Some
+}
+
+test "bound_raw_arguments caps raw text at 512 with a truncation suffix" {
+    let long = ""
+    for _ in 0..600 {
+        long.push("x")
+    }
+    let bounded = bound_raw_arguments(long)
+    assert bounded.len() == 512 + "… [truncated 88 chars]".len()
+    assert bounded.ends_with("… [truncated 88 chars]")
+    let short = bound_raw_arguments("abc")
+    assert short == "abc"
+}
+
+test "bound_raw_arguments cuts at a UTF-8 boundary" {
+    let wide = ""
+    for _ in 0..200 {
+        wide.push("€")
+    }
+    let bounded = bound_raw_arguments(wide)
+    // 200 three-byte scalars: byte 512 lands mid-scalar, so the cut floors to 510.
+    assert bounded.ends_with("… [truncated 30 chars]")
+    let head_len = bounded.len() - "… [truncated 30 chars]".len()
+    assert head_len == 510
+}
+
+test "model qualifiers map to optional reasoning_effort and service_tier" {
+    let conversation = Conversation.new("sys", 2)
+    let cfg = Config { model: "local-model:high:fast", ..Config.default() }
+    let request = build_request(conversation.clone(), cfg, [], true)?
+    assert request.model == "local-model"
+    assert request.reasoning_effort is .Some("high")
+    assert request.service_tier is .Some("priority")
+    let encoded = std.json.encode(request)
+    assert encoded.contains("\"reasoning_effort\":\"high\"")
+    assert encoded.contains("\"service_tier\":\"priority\"")
+    let off_cfg = Config { model: "local-model:off:slow", ..Config.default() }
+    let off = build_request(conversation.clone(), off_cfg, [], false)?
+    assert off.reasoning_effort is .Some("none")
+    assert off.service_tier is .Some("flex")
+    let plain = build_request(conversation, Config { model: "local-model", ..Config.default() }, [], false)?
+    assert plain.reasoning_effort is .None && plain.service_tier is .None
+    let plain_json = std.json.encode(plain)
+    assert !plain_json.contains("reasoning_effort") && !plain_json.contains("service_tier")
+}
+
+test "validate_tool_arguments reports specific schema failures" {
+    let empty: std.json.Value = std.json.Value.parse("{}")?
+    assert validate_tool_arguments("bash", empty) is .Some("missing required argument: command")
+    let path_number: std.json.Value = std.json.Value.parse("{\"path\":42}")?
+    assert validate_tool_arguments("read", path_number) is .Some("argument 'path' must be a string")
+    let negative: std.json.Value = std.json.Value.parse("{\"path\":\"a\",\"offset\":-3}")?
+    assert validate_tool_arguments("read", negative) is .None
+    let fractional: std.json.Value = std.json.Value.parse("{\"path\":\"a\",\"limit\":1.5}")?
+    assert validate_tool_arguments("read", fractional) is .None
+    let missing_path: std.json.Value = std.json.Value.parse("{}")?
+    assert validate_tool_arguments("read", missing_path) is .Some("missing required argument: path")
+    let not_object: std.json.Value = std.json.Value.parse("[1,2]")?
+    assert validate_tool_arguments("write", not_object) is .Some("tool arguments must be a JSON object")
+    let bad_bool: std.json.Value = std.json.Value.parse("{\"path\":\"a\",\"old_string\":\"b\",\"new_string\":\"c\",\"replace_all\":\"yes\"}")?
+    assert validate_tool_arguments("edit", bad_bool) is .Some("argument 'replace_all' must be a boolean")
+    let unknown = validate_tool_arguments("nope", empty)
+    assert unknown is .None
+}
+
+test "grep schema accepts nullable numeric skip and rejects invalid values" {
+    let valid: std.json.Value = std.json.Value.parse(r#"{"pattern":"a+","skip":1.9}"#)?
+    assert validate_tool_arguments("grep", valid) is .None
+    let null_skip: std.json.Value = std.json.Value.parse(r#"{"pattern":"a","skip":null}"#)?
+    assert validate_tool_arguments("grep", null_skip) is .None
+    let negative: std.json.Value = std.json.Value.parse(r#"{"pattern":"a","skip":-1}"#)?
+    assert validate_tool_arguments("grep", negative) is .Some("argument 'skip' must not be negative")
+    let wrong: std.json.Value = std.json.Value.parse(r#"{"pattern":"a","skip":"1"}"#)?
+    assert validate_tool_arguments("grep", wrong) is .Some("argument 'skip' must be a number")
+}
+
+test "bash timeout schema accepts numeric seconds and rejects invalid values" {
+    let whole: std.json.Value = std.json.Value.parse(r#"{"command":"x","timeout":30}"#)?
+    assert validate_tool_arguments("bash", whole) is .None
+    let fractional: std.json.Value = std.json.Value.parse(r#"{"command":"x","timeout":1.5}"#)?
+    assert validate_tool_arguments("bash", fractional) is .None
+    let zero: std.json.Value = std.json.Value.parse(r#"{"command":"x","timeout":0}"#)?
+    assert validate_tool_arguments("bash", zero) is .None
+    let negative: std.json.Value = std.json.Value.parse(r#"{"command":"x","timeout":-1}"#)?
+    assert validate_tool_arguments("bash", negative) is .Some("argument 'timeout' must not be negative")
+    let wrong: std.json.Value = std.json.Value.parse(r#"{"command":"x","timeout":"30"}"#)?
+    assert validate_tool_arguments("bash", wrong) is .Some("argument 'timeout' must be a number")
+}
+
+test "bash service fields validate pty, notify, name, and ready object" {
+    let valid: std.json.Value = std.json.Value.parse(r#"{"command":"x","pty":true,"notify":"ready","name":"web_srv","ready":{"log":"listening","port":8080,"host":"127.0.0.1","timeout":30}}"#)?
+    assert validate_tool_arguments("bash", valid) is .None
+    let bad_pty: std.json.Value = std.json.Value.parse(r#"{"command":"x","pty":"yes"}"#)?
+    assert validate_tool_arguments("bash", bad_pty) is .Some("argument 'pty' must be a boolean")
+    let bad_ready: std.json.Value = std.json.Value.parse(r#"{"command":"x","ready":"now"}"#)?
+    assert validate_tool_arguments("bash", bad_ready) is .Some("argument 'ready' must be an object")
+    let bad_ready_port: std.json.Value = std.json.Value.parse(r#"{"command":"x","ready":{"port":"80"}}"#)?
+    assert validate_tool_arguments("bash", bad_ready_port) is .Some("argument 'ready.port' must be a number")
+    let negative_ready_timeout: std.json.Value = std.json.Value.parse(r#"{"command":"x","ready":{"timeout":-1}}"#)?
+    assert validate_tool_arguments("bash", negative_ready_timeout) is .None
+    let bad_ready_port_fraction: std.json.Value = std.json.Value.parse(r#"{"command":"x","ready":{"port":80.5}}"#)?
+    assert validate_tool_arguments("bash", bad_ready_port_fraction) is .Some("ready.port must be an integer from 1 to 65535")
+    let bad_ready_port_range: std.json.Value = std.json.Value.parse(r#"{"command":"x","ready":{"port":65536}}"#)?
+    assert validate_tool_arguments("bash", bad_ready_port_range) is .Some("ready.port must be an integer from 1 to 65535")
+    let bad_ready_log: std.json.Value = std.json.Value.parse(r#"{"command":"x","ready":{"log":42}}"#)?
+    assert validate_tool_arguments("bash", bad_ready_log) is .Some("argument 'ready.log' must be a string")
+}
+
+test "edit validation accepts a sloppy input script" {
+    let sloppy: std.json.Value = std.json.Value.parse(r#"{"input":"@@:open a.txt\n@@:find\nx\n@@:rep\ny\n"}"#)?
+    assert validate_tool_arguments("edit", sloppy) is .None
+    let wrong: std.json.Value = std.json.Value.parse(r#"{"input":42}"#)?
+    assert validate_tool_arguments("edit", wrong) is .Some("argument 'input' must be a string")
+}
+
+test "validate_tool_arguments accepts well-formed calls" {
+    let read: std.json.Value = std.json.Value.parse("{\"path\":\"a\",\"offset\":0,\"limit\":5}")?
+    assert validate_tool_arguments("read", read) is .None
+    let write: std.json.Value = std.json.Value.parse("{\"path\":\"a\",\"content\":\"\"}")?
+    assert validate_tool_arguments("write", write) is .None
+    let edit: std.json.Value = std.json.Value.parse("{\"path\":\"a\",\"old_string\":\"b\",\"new_string\":\"c\",\"replace_all\":true}")?
+    assert validate_tool_arguments("edit", edit) is .None
+}
+
+test "parse_tool_arguments treats blank as empty object and malformed as none" {
+    let blank = parse_tool_arguments("  \t ")
+    assert blank is .Some
+    if blank is .Some(value) {
+        assert value.is_object()
+        assert value.len() == 0
+    }
+    let malformed = parse_tool_arguments("{\"path\": }")
+    assert malformed is .None
+    let valid = parse_tool_arguments("{\"path\":\"a\"}")
+    assert valid is .Some
+}
+
+test "parse_tool_arguments repairs raw controls and invalid string escapes" {
+    let raw = parse_tool_arguments("{\"command\":\"a\nb\u{1}c\"}")
+    assert raw is .Some
+    if raw is .Some(value) {
+        let command = value.get_view("command")
+        assert command is .Some
+        if command is .Some(field) {
+            assert field.as_str() is .Some("a\nb\u{1}c")
+        }
+    }
+    let bad_escape = parse_tool_arguments(r#"{"command":"a\qb"}"#)
+    assert bad_escape is .Some
+    if bad_escape is .Some(value) {
+        let command = value.get_view("command")
+        assert command is .Some
+        if command is .Some(field) {
+            assert field.as_str() is .Some(r#"a\qb"#)
+        }
+    }
+}
+
+test "resolve_tool_name canonicalizes case and aliases" {
+    assert resolve_tool_name("read") == "read"
+    assert resolve_tool_name("READ") == "read"
+    assert resolve_tool_name("Search") == "grep"
+    assert resolve_tool_name("SEARCH") == "grep"
+    assert resolve_tool_name("Agent") == "task"
+    assert resolve_tool_name("TodoWrite") == "todo"
+    assert resolve_tool_name("NotebookRead") == "read"
+    assert resolve_tool_name("WebSearch") == "web_search"
+    assert resolve_tool_name("CaseAdd") == "CaseAdd"
+}
+
+test "is_known_tool accepts case variants and aliases" {
+    assert is_known_tool("read")
+    assert is_known_tool("READ")
+    assert is_known_tool("Search")
+    assert is_known_tool("grep")
+    assert is_known_tool("TodoWrite")
+    assert is_known_tool("NotebookRead")
+    assert !is_known_tool("nope")
+    assert !is_known_tool("missing_read")
+    assert is_known_tool("task")
+    assert is_known_tool("wait")
+    assert is_known_tool("Agent")
+}
+
+test "gated tools are known dispatch names behind their config knobs" {
+    assert is_known_tool("web_search")
+    assert is_known_tool("WebSearch")
+    assert is_known_tool("github")
+    assert is_known_tool("GitHub")
+    assert is_known_tool("gitlab")
+    assert is_known_tool("GitLab")
+    assert is_known_tool("checkpoint")
+    assert is_known_tool("Checkpoint")
+    assert is_known_tool("rewind")
+    assert is_known_tool("Rewind")
+    assert is_known_tool("ast_grep")
+    assert is_known_tool("retain")
+    assert is_known_tool("Retain")
+    assert is_known_tool("recall")
+    assert is_known_tool("Recall")
+}
+
+test "gitlab checkpoint and rewind specs advertise only when their knob is enabled" {
+    let base = default_tool_specs_for(Config.default())?
+    // the default advertised set is unchanged: the new gates stay off.
+    assert base.len() == 13
+    let gl = default_tool_specs_for(Config { gitlab_enabled: true, ..Config.default() })?
+    assert gl.len() == 14
+    assert gl[12].name == "gitlab"
+    assert gl[12].description == gitlab_tool_description()
+    assert std.json.Value.encode(gl[12].parameters) == std.json.Value.encode(gitlab_tool_parameters())
+    let cp = default_tool_specs_for(Config { checkpoint_enabled: true, ..Config.default() })?
+    assert cp.len() == 15
+    assert cp[12].name == "checkpoint"
+    assert cp[12].description == checkpoint_tool_description()
+    assert std.json.Value.encode(cp[12].parameters) == std.json.Value.encode(checkpoint_tool_parameters())
+    assert cp[13].name == "rewind"
+    assert cp[13].description == rewind_tool_description()
+    assert std.json.Value.encode(cp[13].parameters) == std.json.Value.encode(rewind_tool_parameters())
+    // debug appends last, after the checkpoint family.
+    assert cp[14].name == "debug"
+    // The stable base prefix keeps its positions regardless of the gates.
+    for i in 0u64..12 {
+        assert base[i].name == gl[i].name && base[i].name == cp[i].name
+    }
+    // gitlab validation delegates to the gitlab module; checkpoint/rewind
+    // delegate to their validators.
+    let bad_op = std.json.Value.parse(r#"{"op":"nope"}"#)?
+    assert validate_tool_arguments("gitlab", bad_op) is .Some
+    let ok_op = std.json.Value.parse(r#"{"op":"repo_view","repo":"group/project"}"#)?
+    assert validate_tool_arguments("GitLab", ok_op) is .None
+    let no_goal = std.json.Value.parse("{}")?
+    assert validate_tool_arguments("checkpoint", no_goal) is .Some
+    let blank_goal = std.json.Value.parse(r#"{"goal":"   "}"#)?
+    assert validate_tool_arguments("Checkpoint", blank_goal) is .Some
+    let ok_goal = std.json.Value.parse(r#"{"goal":"explore the parser"}"#)?
+    assert validate_tool_arguments("checkpoint", ok_goal) is .None
+    let no_report = std.json.Value.parse("{}")?
+    assert validate_tool_arguments("rewind", no_report) is .Some
+    let blank_report = std.json.Value.parse(r#"{"report":"  "}"#)?
+    assert validate_tool_arguments("Rewind", blank_report) is .Some
+    let ok_report = std.json.Value.parse(r#"{"report":"the parser is fine"}"#)?
+    assert validate_tool_arguments("rewind", ok_report) is .None
+}
+
+test "gated tool specs advertise only when their knob is enabled" {
+    let base = default_tool_specs_for(Config.default())?
+    // ask and debug are enabled by default and append after the base tools.
+    assert base.len() == 13
+    assert base[11].name == "ask"
+    assert std.json.Value.encode(base[11].parameters) == std.json.Value.encode(ask_tool_parameters())
+    assert base[12].name == "debug"
+    assert base[12].description == debug_tool_description()
+    let no_ask = default_tool_specs_for(Config { ask_enabled: false, ..Config.default() })?
+    assert no_ask.len() == 12
+    let no_debug = default_tool_specs_for(Config { debug_enabled: false, ..Config.default() })?
+    assert no_debug.len() == 12 && no_debug[11].name == "ask"
+    let search = default_tool_specs_for(Config { web_search_enabled: true, ..Config.default() })?
+    assert search.len() == 14
+    assert search[11].name == "ask"
+    assert search[12].name == "web_search"
+    assert std.json.Value.encode(search[12].parameters) == r#"{"type":"object","properties":{"query":{"type":"string","description":"Search query"},"recency":{"type":"string","enum":["day","week","month","year"],"description":"Limit to recent results: day, week, month, or year"},"limit":{"type":"integer","description":"Maximum number of results"},"provider":{"type":"string","enum":["searxng","hackernews"],"description":"Force a provider: searxng or hackernews"}},"required":["query"]}"#
+    let gh = default_tool_specs_for(Config { github_enabled: true, ..Config.default() })?
+    assert gh.len() == 14
+    assert gh[12].name == "github"
+    assert std.json.Value.encode(gh[12].parameters) == std.json.Value.encode(github_tool_parameters())
+    let both = default_tool_specs_for(Config { web_search_enabled: true, github_enabled: true, ..Config.default() })?
+    assert both.len() == 15
+    assert both[12].name == "web_search"
+    assert both[13].name == "github"
+    let ag = default_tool_specs_for(Config { ast_grep_enabled: true, ..Config.default() })?
+    assert ag.len() == 14
+    assert ag[12].name == "ast_grep"
+    assert std.json.Value.encode(ag[12].parameters) == std.json.Value.encode(ast_grep_tool_parameters())
+    let all_gated = default_tool_specs_for(Config { web_search_enabled: true, github_enabled: true, ast_grep_enabled: true, ..Config.default() })?
+    assert all_gated.len() == 16
+    assert all_gated[12].name == "web_search"
+    assert all_gated[13].name == "github"
+    assert all_gated[14].name == "ast_grep"
+    // the memory family appends after every other gate; debug appends last.
+    let mem = default_tool_specs_for(Config { memory_enabled: true, ..Config.default() })?
+    assert mem.len() == 18
+    assert mem[12].name == "retain"
+    assert mem[13].name == "recall"
+    assert mem[14].name == "memory_edit"
+    assert mem[15].name == "reflect"
+    assert mem[16].name == "learn"
+    assert mem[17].name == "debug"
+    assert std.json.Value.encode(mem[12].parameters) == r#"{"type":"object","properties":{"content":{"type":"string","description":"Fact or lesson to store"},"kind":{"type":"string","description":"Memory kind, e.g. note or lesson"},"context":{"type":"string","description":"Where the memory applies"},"tags":{"type":"array","items":{"type":"string"},"description":"Keywords for retrieval"}},"required":["content"]}"#
+    assert std.json.Value.encode(mem[13].parameters) == r#"{"type":"object","properties":{"query":{"type":"string","description":"Search query over long-term memory"},"limit":{"type":"integer","description":"Maximum memories to return"}},"required":["query"]}"#
+    assert std.json.Value.encode(mem[14].parameters) == r#"{"type":"object","properties":{"op":{"type":"string","enum":["update","forget","invalidate"],"description":"update, forget, or invalidate a memory"},"id":{"type":"string","description":"Memory id"},"content":{"type":"string","description":"New content (for update)"},"importance":{"type":"number","description":"Relevance 0-1 (for update)"},"replacement_id":{"type":"string","description":"Memory that replaces an invalidated one"}},"required":["op","id"]}"#
+    assert std.json.Value.encode(mem[15].parameters) == r#"{"type":"object","properties":{"query":{"type":"string","description":"Question to answer from long-term memory"},"context":{"type":"string","description":"Additional context for the synthesis"}},"required":["query"]}"#
+    assert std.json.Value.encode(mem[16].parameters) == r#"{"type":"object","properties":{"memory":{"type":"string","description":"Lesson or fact to capture"},"context":{"type":"string","description":"Where the lesson applies"}},"required":["memory"]}"#
+    let everything = default_tool_specs_for(Config { web_search_enabled: true, github_enabled: true, ast_grep_enabled: true, lsp_enabled: true, memory_enabled: true, ..Config.default() })?
+    // 11 base + ask (default on) + the four gates + the memory family last.
+    assert everything.len() == 22
+    assert everything[16].name == "retain"
+    assert everything[17].name == "recall"
+    assert everything[18].name == "memory_edit"
+    assert everything[19].name == "reflect"
+    assert everything[20].name == "learn"
+    assert everything[21].name == "debug"
+    // the base list keeps its cached-prefix positions regardless of the gates
+    for i in 0u64..11 {
+        assert both[i].name == base[i].name
+    }
+}
+
+test "ast_edit manage_skill and context tool specs advertise only when their knob is enabled" {
+    let base = default_tool_specs_for(Config.default())?
+    // the default advertised set is unchanged: the new gates stay off.
+    assert base.len() == 13
+    assert is_known_tool("ast_edit")
+    assert is_known_tool("manage_skill")
+    assert is_known_tool("context_notes")
+    assert is_known_tool("new_context")
+    let ae = default_tool_specs_for(Config { ast_edit_enabled: true, ..Config.default() })?
+    assert ae.len() == 14
+    assert ae[12].name == "ast_edit"
+    assert ae[12].description == ast_edit_tool_description()
+    assert std.json.Value.encode(ae[12].parameters) == std.json.Value.encode(ast_edit_tool_parameters())
+    let ms = default_tool_specs_for(Config { manage_skill_enabled: true, ..Config.default() })?
+    assert ms.len() == 14
+    assert ms[12].name == "manage_skill"
+    assert ms[12].description == manage_skill_tool_description()
+    assert std.json.Value.encode(ms[12].parameters) == std.json.Value.encode(manage_skill_tool_parameters())
+    let cm = default_tool_specs_for(Config { context_management_enabled: true, ..Config.default() })?
+    assert cm.len() == 15
+    assert cm[12].name == "context_notes"
+    assert cm[12].description == context_notes_tool_description()
+    assert std.json.Value.encode(cm[12].parameters) == std.json.Value.encode(context_notes_tool_parameters())
+    assert cm[13].name == "new_context"
+    assert cm[13].description == new_context_tool_description()
+    assert std.json.Value.encode(cm[13].parameters) == std.json.Value.encode(new_context_tool_parameters())
+    assert cm[14].name == "debug"
+    // the stable base prefix (11 built-ins + ask) keeps its positions
+    // regardless of the gates; only debug's slot shifts after them.
+    for i in 0u64..12 {
+        assert base[i].name == default_tool_specs_for(Config { ast_edit_enabled: true, manage_skill_enabled: true, context_management_enabled: true, ..Config.default() })?[i].name
+    }
+}
+
+test "ast_edit manage_skill and context tool validation delegates to the modules" {
+    let no_ops = std.json.Value.parse("{}")?
+    assert validate_tool_arguments("ast_edit", no_ops) is .Some
+    let ok_edit = std.json.Value.parse(r#"{"ops":[{"pat":"console.log($$$A)","out":"log($$$A)"}],"paths":["src"]}"#)?
+    assert validate_tool_arguments("ast_edit", ok_edit) is .None
+    let no_action = std.json.Value.parse("{}")?
+    assert validate_tool_arguments("manage_skill", no_action) is .Some("missing required argument: action")
+    let bad_action = std.json.Value.parse(r#"{"action":"remove","name":"x"}"#)?
+    assert validate_tool_arguments("manage_skill", bad_action) is .Some("argument 'action' must be one of create, update, delete")
+    let ok_skill = std.json.Value.parse(r#"{"action":"delete","name":"my-skill"}"#)?
+    assert validate_tool_arguments("manage_skill", ok_skill) is .None
+    let blank_note = std.json.Value.parse(r#"{"text":"   "}"#)?
+    assert validate_tool_arguments("context_notes", blank_note) is .Some("argument 'text' must not be empty")
+    let ok_read = std.json.Value.parse("{}")?
+    assert validate_tool_arguments("context_notes", ok_read) is .None
+    let ok_new = std.json.Value.parse("{}")?
+    assert validate_tool_arguments("new_context", ok_new) is .None
+    let not_object = std.json.Value.parse("[1]")?
+    assert validate_tool_arguments("new_context", not_object) is .Some("tool arguments must be a JSON object")
+}
+
+test "custom tool specs append after the gated specs and keep the prefix stable" {
+    let base = default_tool_specs_for(Config.default())?
+    assert base.len() == 13
+    let declared: std.json.Value = std.json.Value.parse(r#"{"type":"object","properties":{"path":{"type":"string"}},"required":["path"]}"#)?
+    let enabled = CustomToolDef { name: "git_status", description: "One-line git status", command: "git status --short", parameters: .Some(declared.clone()) }
+    let disabled = CustomToolDef { name: "off_tool", description: "Off", command: "echo off", enabled: .Some(false) }
+    let invalid = CustomToolDef { name: "9bad", description: "Bad", command: "x" }
+    let with_custom = default_tool_specs_for(Config { custom_tools: [enabled.clone(), disabled, invalid], ..Config.default() })?
+    // Only the enabled, valid def advertises, appended after every gated spec.
+    assert with_custom.len() == 14
+    assert with_custom[13].name == "git_status"
+    assert with_custom[13].description == "One-line git status"
+    assert std.json.Value.encode(with_custom[13].parameters) == std.json.Value.encode(declared)
+    // The built-in and gated prefix is unchanged by custom tools.
+    for i in 0u64..13 {
+        assert with_custom[i].name == base[i].name
+    }
+    // Custom specs keep config order and land after the memory family when
+    // the memory gate is on.
+    let all_gated = default_tool_specs_for(Config { web_search_enabled: true, memory_enabled: true, custom_tools: [enabled.clone()], ..Config.default() })?
+    assert all_gated.len() == 20
+    assert all_gated[14].name == "recall"
+    assert all_gated[15].name == "memory_edit"
+    assert all_gated[19].name == "git_status"
+    // An empty custom_tools list is byte-for-byte the current behavior.
+    let empty = default_tool_specs_for(Config { custom_tools: [], ..Config.default() })?
+    assert empty.len() == base.len()
+    for i in 0u64..base.len() {
+        assert empty[i].name == base[i].name
+        assert std.json.Value.encode(empty[i].parameters) == std.json.Value.encode(base[i].parameters)
+    }
+}
+
+test "gated tool validation delegates to the tool-specific validators" {
+    let query = std.json.Value.parse(r#"{"query":"blood language"}"#)?
+    assert validate_tool_arguments("web_search", query) is .None
+    let empty = std.json.Value.parse("{}")?
+    assert validate_tool_arguments("web_search", empty) is .Some
+    let bad_recency = std.json.Value.parse(r#"{"query":"x","recency":"decade"}"#)?
+    assert validate_tool_arguments("WebSearch", bad_recency) is .Some
+    let bad_op = std.json.Value.parse(r#"{"op":"nope"}"#)?
+    assert validate_tool_arguments("github", bad_op) is .Some
+    let ok_op = std.json.Value.parse(r#"{"op":"repo_view"}"#)?
+    assert validate_tool_arguments("GitHub", ok_op) is .None
+    let bad_pat = std.json.Value.parse(r#"{"pat":42}"#)?
+    assert validate_tool_arguments("ast_grep", bad_pat) is .Some
+    let ok_pat = std.json.Value.parse(r#"{"pat":"console.log($$$)"}"#)?
+    assert validate_tool_arguments("ast_grep", ok_pat) is .None
+    let bad_debug = std.json.Value.parse(r#"{"action":"launch"}"#)?
+    assert validate_tool_arguments("debug", bad_debug) == .Some("program is required for launch")
+    let ok_debug = std.json.Value.parse(r#"{"action":"threads"}"#)?
+    assert validate_tool_arguments("Debug", ok_debug) is .None
+}
+
+test "memory tool validation rejects malformed retain and recall arguments" {
+    // retain: content is required, non-blank, and string-typed.
+    let no_content = std.json.Value.parse("{}")?
+    assert validate_tool_arguments("retain", no_content) is .Some
+    let blank_content = std.json.Value.parse(r#"{"content":"   "}"#)?
+    assert validate_tool_arguments("Retain", blank_content) is .Some
+    let numeric_content = std.json.Value.parse(r#"{"content":42}"#)?
+    assert validate_tool_arguments("retain", numeric_content) is .Some
+    let ok_retain = std.json.Value.parse(r#"{"content":"Prefer MemFs","kind":"lesson","context":"repo","tags":["testing"]}"#)?
+    assert validate_tool_arguments("retain", ok_retain) is .None
+    // retain: kind/context must be strings, tags an array of strings.
+    let bad_kind = std.json.Value.parse(r#"{"content":"x","kind":42}"#)?
+    assert validate_tool_arguments("retain", bad_kind) is .Some
+    let bad_tags = std.json.Value.parse(r#"{"content":"x","tags":"testing"}"#)?
+    assert validate_tool_arguments("retain", bad_tags) is .Some
+    let bad_tag_item = std.json.Value.parse(r#"{"content":"x","tags":["ok",42]}"#)?
+    assert validate_tool_arguments("retain", bad_tag_item) is .Some
+    // recall: query is required and non-blank; limit a non-negative integer.
+    let no_query = std.json.Value.parse("{}")?
+    assert validate_tool_arguments("recall", no_query) is .Some
+    let blank_query = std.json.Value.parse(r#"{"query":" \t"}"#)?
+    assert validate_tool_arguments("Recall", blank_query) is .Some
+    let negative_limit = std.json.Value.parse(r#"{"query":"x","limit":-1}"#)?
+    assert validate_tool_arguments("recall", negative_limit) is .Some
+    let numeric_limit = std.json.Value.parse(r#"{"query":"x","limit":"5"}"#)?
+    assert validate_tool_arguments("recall", numeric_limit) is .Some
+    let ok_recall = std.json.Value.parse(r#"{"query":"memfs","limit":5}"#)?
+    assert validate_tool_arguments("recall", ok_recall) is .None
+}
+
+test "memory family validation rejects malformed edit reflect and learn arguments" {
+    // memory_edit: op is required and one of the three ops, id required non-blank.
+    let no_op = std.json.Value.parse("{}")?
+    assert validate_tool_arguments("memory_edit", no_op) is .Some("missing required argument: op")
+    let bad_op = std.json.Value.parse(r#"{"op":"delete","id":"m-1"}"#)?
+    assert validate_tool_arguments("memory_edit", bad_op) is .Some("argument 'op' must be one of: update, forget, invalidate")
+    let no_id = std.json.Value.parse(r#"{"op":"forget"}"#)?
+    assert validate_tool_arguments("memory_edit", no_id) is .Some("missing required argument: id")
+    let blank_id = std.json.Value.parse(r#"{"op":"forget","id":"  "}"#)?
+    assert validate_tool_arguments("memory_edit", blank_id) is .Some("argument 'id' must not be empty")
+    let numeric_id = std.json.Value.parse(r#"{"op":"forget","id":42}"#)?
+    assert validate_tool_arguments("memory_edit", numeric_id) is .Some("argument 'id' must be a string")
+    // update requires content or importance (the OMP rule)
+    let bare_update = std.json.Value.parse(r#"{"op":"update","id":"m-1"}"#)?
+    assert validate_tool_arguments("memory_edit", bare_update) is .Some("memory_edit update requires content or importance.")
+    let ok_update = std.json.Value.parse(r#"{"op":"update","id":"m-1","content":"new","importance":0.5}"#)?
+    assert validate_tool_arguments("memory_edit", ok_update) is .None
+    let ok_importance = std.json.Value.parse(r#"{"op":"update","id":"m-1","importance":1}"#)?
+    assert validate_tool_arguments("memory_edit", ok_importance) is .None
+    let blank_content = std.json.Value.parse(r#"{"op":"update","id":"m-1","content":"  "}"#)?
+    assert validate_tool_arguments("memory_edit", blank_content) is .Some("argument 'content' must not be empty")
+    let numeric_importance = std.json.Value.parse(r#"{"op":"update","id":"m-1","importance":"high"}"#)?
+    assert validate_tool_arguments("memory_edit", numeric_importance) is .Some("argument 'importance' must be a number")
+    let numeric_replacement = std.json.Value.parse(r#"{"op":"invalidate","id":"m-1","replacement_id":7}"#)?
+    assert validate_tool_arguments("memory_edit", numeric_replacement) is .Some("argument 'replacement_id' must be a string")
+    let ok_forget = std.json.Value.parse(r#"{"op":"forget","id":"m-1"}"#)?
+    assert validate_tool_arguments("memory_edit", ok_forget) is .None
+    let ok_invalidate = std.json.Value.parse(r#"{"op":"invalidate","id":"m-1","replacement_id":"m-2"}"#)?
+    assert validate_tool_arguments("memory_edit", ok_invalidate) is .None
+    let not_object = std.json.Value.parse("[1]")?
+    assert validate_tool_arguments("memory_edit", not_object) is .Some("tool arguments must be a JSON object")
+    // reflect: query required non-blank, context an optional string.
+    let no_query = std.json.Value.parse("{}")?
+    assert validate_tool_arguments("reflect", no_query) is .Some("missing required argument: query")
+    let blank_query = std.json.Value.parse(r#"{"query":" \t"}"#)?
+    assert validate_tool_arguments("Reflect", blank_query) is .Some("argument 'query' must not be empty")
+    let numeric_query = std.json.Value.parse(r#"{"query":42}"#)?
+    assert validate_tool_arguments("reflect", numeric_query) is .Some("argument 'query' must be a string")
+    let bad_context = std.json.Value.parse(r#"{"query":"x","context":42}"#)?
+    assert validate_tool_arguments("reflect", bad_context) is .Some("argument 'context' must be a string")
+    let ok_reflect = std.json.Value.parse(r#"{"query":"what do I know?","context":"the repo"}"#)?
+    assert validate_tool_arguments("reflect", ok_reflect) is .None
+    // learn: memory required non-blank; skill/global scope refused honestly.
+    let no_memory = std.json.Value.parse("{}")?
+    assert validate_tool_arguments("learn", no_memory) is .Some("missing required argument: memory")
+    let blank_memory = std.json.Value.parse(r#"{"memory":"  "}"#)?
+    assert validate_tool_arguments("Learn", blank_memory) is .Some("argument 'memory' must not be empty")
+    let numeric_memory = std.json.Value.parse(r#"{"memory":42}"#)?
+    assert validate_tool_arguments("learn", numeric_memory) is .Some("argument 'memory' must be a string")
+    let bad_context_learn = std.json.Value.parse(r#"{"memory":"x","context":42}"#)?
+    assert validate_tool_arguments("learn", bad_context_learn) is .Some("argument 'context' must be a string")
+    let with_skill = std.json.Value.parse(r#"{"memory":"x","skill":{"action":"create"}}"#)?
+    assert validate_tool_arguments("learn", with_skill) is .Some("argument 'skill' is not supported: this harness has no managed skills")
+    let global_scope = std.json.Value.parse(r#"{"memory":"x","scope":"global"}"#)?
+    assert validate_tool_arguments("learn", global_scope) is .Some("Global memory scope is not available; this harness's memory store is project-only.")
+    let numeric_scope = std.json.Value.parse(r#"{"memory":"x","scope":1}"#)?
+    assert validate_tool_arguments("learn", numeric_scope) is .Some("argument 'scope' must be a string")
+    let project_scope = std.json.Value.parse(r#"{"memory":"x","scope":"project","context":"repo"}"#)?
+    assert validate_tool_arguments("learn", project_scope) is .None
+    let ok_learn = std.json.Value.parse(r#"{"memory":"Run blood check first"}"#)?
+    assert validate_tool_arguments("learn", ok_learn) is .None
+}
+
+test "task and wait validation rejects missing, empty, and mistyped arguments" {
+    let missing: std.json.Value = std.json.Value.parse("{}")?
+    assert validate_tool_arguments("task", missing) is .Some("missing required argument: prompt")
+    let empty: std.json.Value = std.json.Value.parse("{\"prompt\":\"   \"}")?
+    assert validate_tool_arguments("task", empty) is .Some("argument 'prompt' must not be empty")
+    let typed: std.json.Value = std.json.Value.parse("{\"prompt\":5}")?
+    assert validate_tool_arguments("task", typed) is .Some("argument 'prompt' must be a string")
+    let bad_background: std.json.Value = std.json.Value.parse("{\"prompt\":\"go\",\"background\":\"yes\"}")?
+    assert validate_tool_arguments("task", bad_background) is .Some("argument 'background' must be a boolean")
+    let ok: std.json.Value = std.json.Value.parse("{\"prompt\":\"go\",\"description\":\"d\",\"model\":\"m\",\"profile\":\"p\",\"background\":true}")?
+    assert validate_tool_arguments("task", ok) is .None
+    let alias = std.json.Value.parse(r#"{"task":"go","agent":"scout","async":true}"#)?
+    let .Ok(TaskRequest.Flat { request }) = parse_task_request(alias) else { assert false; return }
+    assert request.prompt == "go" && request.profile == "scout" && request.background
+    assert validate_tool_arguments("task", alias).is_none()
+    let conflict = std.json.Value.parse(r#"{"tasks":[{"task":"go","background":true,"async":false}]}"#)?
+    assert validate_tool_arguments("task", conflict) is .Some("arguments 'tasks[0].background' and 'tasks[0].async' must agree")
+    let batch: std.json.Value = std.json.Value.parse("{\"context\":\"shared\",\"tasks\":[{\"task\":\"one\"},{\"task\":\"two\",\"profile\":\"p\"}]}")?
+    assert validate_tool_arguments("task", batch) is .None
+    let bad_batch: std.json.Value = std.json.Value.parse("{\"tasks\":[]}")?
+    assert validate_tool_arguments("task", bad_batch) is .Some("argument 'tasks' must not be empty; provide at least one task item")
+    let batch_top_profile: std.json.Value = std.json.Value.parse("{\"profile\":\"p\",\"tasks\":[{\"task\":\"one\"}]}")?
+    assert validate_tool_arguments("task", batch_top_profile) is .Some("top-level `profile` is not part of the batch shape; set `profile` on each task item")
+    let wait_empty: std.json.Value = std.json.Value.parse("{}")?
+    assert validate_tool_arguments("wait", wait_empty) is .None
+    let wait_set: std.json.Value = std.json.Value.parse("{\"timeout_ms\":1500}")?
+    assert validate_tool_arguments("wait", wait_set) is .None
+    let wait_negative: std.json.Value = std.json.Value.parse("{\"timeout_ms\":-1}")?
+    assert validate_tool_arguments("wait", wait_negative) is .Some("argument 'timeout_ms' must not be negative")
+    let wait_typed: std.json.Value = std.json.Value.parse("{\"timeout_ms\":\"5\"}")?
+    assert validate_tool_arguments("wait", wait_typed) is .Some("argument 'timeout_ms' must be an integer")
+}
+
+test "validate_tool_arguments canonicalizes the tool name" {
+    let empty: std.json.Value = std.json.Value.parse("{}")?
+    assert validate_tool_arguments("Bash", empty) is .Some("missing required argument: command")
+    let search_ok: std.json.Value = std.json.Value.parse("{\"pattern\":\"a\",\"timeout_ms\":5}")?
+    assert validate_tool_arguments("Search", search_ok) is .None
+    let bad_case: std.json.Value = std.json.Value.parse("{\"pattern\":\"a\",\"case\":\"no\"}")?
+    assert validate_tool_arguments("SEARCH", bad_case) is .Some("argument 'case' must be a boolean")
+    let todo_bad: std.json.Value = std.json.Value.parse("{\"op\":\"nope\"}")?
+    assert validate_tool_arguments("TodoWrite", todo_bad) is .Some("Invalid todo arguments: unknown op 'nope'")
+    assert validate_tool_arguments("nope", empty) is .None
+}
+
+test "provider request carries configured sampling, reasoning effort, and alias-resolved model" {
+    let model = ModelProfile { id: "canonical-model", context_window: 8192u64, max_output_tokens: 1024u64, local: true, aliases: ["alias-model"], temperature: .Some(0.2), top_p: .Some(0.8), seed: .Some(42u64), reasoning_effort: .Some("medium") }
+    let config = Config { model: "alias-model", models: [model], stop: ["STOP"], ..Config.default() }
+    let conversation = Conversation.new("system", 4u64)
+    let request = build_request(conversation, config, [], true)?
+    assert request.model == "canonical-model"
+    assert (request.temperature ?? 0.0) == 0.2
+    assert (request.top_p ?? 0.0) == 0.8
+    assert request.seed == .Some(42u64)
+    assert (request.reasoning_effort ?? "") == "medium"
+    assert request.stop == ["STOP"]
+}
+
+test "tool allow/deny lists remove specs and dispatch disabled tools" {
+    let config = Config { tools_disabled: ["web_search", "bash"], tools_enabled: ["read", "write", "web_search", "bash"], web_search_enabled: true, ..Config.default() }
+    let specs = default_tool_specs_for(config.clone())?
+    let names: Vec<str> = []
+    for spec in specs {
+        names.push(spec.name.clone())
+    }
+    assert names.contains("read") && names.contains("write")
+    assert !names.contains("bash")
+    assert !names.contains("web_search")
+    assert tool_lists_allow(config.tools_enabled.clone(), config.tools_disabled.clone(), "read")
+    assert !tool_lists_allow(config.tools_enabled.clone(), config.tools_disabled.clone(), "search")
+}
+
+test "codex request body maps system prompt, messages, tools, and tool results" {
+    let conversation = Conversation.new("You are Codex.", 8u64)
+    conversation.append_user("Read README.md")
+    conversation.record_turn_result(AgentTurn {
+        message: Message {
+            role: "assistant",
+            content: "",
+            tool_calls: [ToolCall { id: "call_1", name: "read", arguments: "{\"path\":\"README.md\"}" }],
+            tool_call_id: .None,
+        },
+        results: [ToolResult { call_id: "call_1", ok: true, output: "hello", error: "" }],
+        unresolved_tool_call_ids: [],
+    })
+    conversation.append_assistant(Message { role: "assistant", content: "Done", tool_calls: [], tool_call_id: .None })
+    let spec = ToolSpec { name: "read", description: "Read a file", parameters: std.json.Value.parse(r#"{"type":"object"}"#)? }
+    let config = Config { model: "gpt-6-luna", reasoning_effort: "high", ..Config.default() }
+    let request = build_request(conversation, config.clone(), [spec], false)?
+    let body = codex_provider_request_body(config, request)
+    assert body.contains("\"model\":\"gpt-6-luna\"")
+    assert body.contains("\"instructions\":\"You are Codex.\"")
+    assert body.contains("\"type\":\"input_text\"")
+    assert body.contains("\"type\":\"output_text\"")
+    assert body.contains("\"type\":\"function_call\"")
+    assert body.contains("\"call_id\":\"call_1\"")
+    assert body.contains("\"type\":\"function_call_output\"")
+    assert body.contains("\"type\":\"function\"")
+    assert body.contains("\"name\":\"read\"")
+    assert body.contains("\"stream\":true")
+    assert body.contains("\"store\":false")
+    assert body.contains("\"reasoning\":{\"effort\":\"high\"}")
+    assert !body.contains("max_tokens")
+    assert !body.contains("\"messages\"")
+}
+
+test "codex keeps appended system notices as ordered developer input, not instructions" {
+    let conversation = Conversation.new("stable head", 8u64)
+    conversation.append_user("first question")
+    let notes: Vec<str> = ["remember the build flag"]
+    hooks_append_context_notice(mut conversation, "UserPromptSubmit", notes)
+    conversation.append_user("second question")
+    let config = Config { model: "gpt-6-luna", ..Config.default() }
+    let request = build_request(conversation, config.clone(), [], true)?
+    let body = codex_provider_request_body(config, request)
+    assert body.contains("\"instructions\":\"stable head\"")
+    assert !body.contains("\"instructions\":\"stable head\\n")
+    assert body.contains("\"role\":\"developer\"")
+    assert body.contains("remember the build flag")
+    let .Some(first_pos) = std.text.find_sub_in(body, 0u64, body.len(), "first question") else { assert false; return }
+    let .Some(note_pos) = std.text.find_sub_in(body, 0u64, body.len(), "remember the build flag") else { assert false; return }
+    let .Some(second_pos) = std.text.find_sub_in(body, 0u64, body.len(), "second question") else { assert false; return }
+    assert first_pos < note_pos && note_pos < second_pos
+}
+
+test "chat keeps a system notice at its appended position without changing the head" {
+    let conversation = Conversation.new("stable head", 8u64)
+    conversation.append_user("first question")
+    let notes: Vec<str> = ["remember the build flag"]
+    hooks_append_context_notice(mut conversation, "UserPromptSubmit", notes)
+    conversation.append_user("second question")
+    let request = build_request(conversation, Config { model: "m", ..Config.default() }, [], true)?
+    assert request.messages.len() == 4u64
+    assert request.messages[0].role == "system" && request.messages[0].content == "stable head"
+    assert request.messages[1].role == "user" && request.messages[1].content == "first question"
+    assert request.messages[2].role == "system" && request.messages[2].content.contains("remember the build flag")
+    assert request.messages[3].role == "user" && request.messages[3].content == "second question"
+}
+
+test "codex request body carries the session prompt cache key" {
+    let conversation = Conversation.new("You are Codex.", 8u64)
+    let config = Config { model: "gpt-6-luna", session_path: "/sessions/a.jsonl", ..Config.default() }
+    let request = build_request(conversation, config.clone(), [], true)?
+    let body = codex_provider_request_body(config.clone(), request)
+    let expected = config.prompt_cache_key()
+    assert expected.len() == 36u64
+    assert body.contains("\"prompt_cache_key\":\"${expected}\"")
+}
+
+test "configured reasoning effort reaches the wire and off maps to none" {
+    let conversation = Conversation.new("sys", 2)
+    let high = build_request(conversation.clone(), Config { model: "m", reasoning_effort: "high", ..Config.default() }, [], false)?
+    assert high.reasoning_effort is .Some("high")
+    let off = build_request(conversation.clone(), Config { model: "m", reasoning_effort: "off", ..Config.default() }, [], false)?
+    assert off.reasoning_effort is .Some("none")
+    assert std.json.encode(off).contains("\"reasoning_effort\":\"none\"")
+    let none_cfg = build_request(conversation.clone(), Config { model: "m", reasoning_effort: "none", ..Config.default() }, [], false)?
+    assert none_cfg.reasoning_effort is .Some("none")
+    // Empty stays absent.
+    let absent = build_request(conversation.clone(), Config { model: "m", ..Config.default() }, [], false)?
+    assert absent.reasoning_effort is .None
+    // Model profile override wins over the config default.
+    let model_override = build_request(conversation.clone(), Config {
+        model: "m",
+        reasoning_effort: "high",
+        models: [ModelProfile { id: "m", context_window: 8192u64, max_output_tokens: 1024u64, local: true, reasoning_effort: .Some("low") }],
+        ..Config.default()
+    }, [], false)?
+    assert model_override.reasoning_effort is .Some("low")
+    assert reasoning_effort_wire_value("off") == "none"
+    assert reasoning_effort_wire_value("xhigh") == "xhigh"
+}
+
+test "assistant reasoning replays on the wire and empty reasoning stays absent" {
+    let conversation = Conversation.new("sys", 2)
+    conversation.append_assistant(Message { role: "assistant", content: "a", tool_calls: [], tool_call_id: .None, reasoning: .Some("chain"), duration_ms: .None })
+    conversation.append_assistant(Message { role: "assistant", content: "b", tool_calls: [], tool_call_id: .None, reasoning: .None, duration_ms: .None })
+    conversation.append_user("again")
+    let request = build_request(conversation, Config { model: "m", ..Config.default() }, [], false)?
+    assert request.messages.len() == 4
+    let encoded = std.json.encode(request)
+    // The reasoning turn carries it; the empty turn omits the field entirely.
+    assert encoded.contains(r#""reasoning":"chain""#)
+    assert std.text.find_sub_in(encoded, 0u64, encoded.len(), r#""reasoning":"chain""#).is_some()
+    // Non-assistant roles never carry reasoning.
+    assert request.messages[3].reasoning.is_none()
+}
+
+test "codex body maps an off effort to none and keeps explicit levels" {
+    let conversation = Conversation.new("sys", 2)
+    let cfg = Config { model: "gpt-6-luna", reasoning_effort: "off", ..Config.default() }
+    let request = build_request(conversation.clone(), cfg.clone(), [], true)?
+    let body = codex_provider_request_body(cfg, request)
+    assert body.contains("\"reasoning\":{\"effort\":\"none\"}")
+    let high_cfg = Config { model: "gpt-6-luna", reasoning_effort: "high", ..Config.default() }
+    let high_request = build_request(conversation, high_cfg.clone(), [], true)?
+    assert codex_provider_request_body(high_cfg, high_request).contains("\"reasoning\":{\"effort\":\"high\"}")
+}
