@@ -337,14 +337,25 @@ priv fn run_serve(port: u16, config_path: str) -> u8 needs { std.sys.Env, std.sy
     0u8
 }
 
-pub fn main() -> u8 needs { std.sys.Env } {
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs } {
     let args = std.os.args()
     let port = serve_port(args)
     let config_path = serve_config_path()
     provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup } {
         try { provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, http.SseHub.Memory(http.SseHubConfig { max_pending_per_conn: 256u64 }), http.WorkerLane.None, http.PipeLane.None, http.Ticker.None } {
             provide { tls.Unaudited } {
-                provide { http.Client.Reactor(http.ClientReactorConfig.default()) } {
+                // The http reactor is fail-closed (allow_http/allow_private_ips
+                // default false). The CLI opens it from the config; the bridge
+                // hosts must do the same or loopback/http providers are
+                // refused before any request leaves the process.
+                let loaded_network = match rainbowblood.load_layered_config(config_path.clone()) {
+                    .Ok(layered) => layered.effective.clone(),
+                    .Err(error) => { let _ = rainbowblood.ConfigLayerError.message(error); rainbowblood.Config.default() },
+                }
+                let reactor_config = http.ClientReactorConfig.default()
+                let reactor_config = http.ClientReactorConfig.with_allow_http(reactor_config, loaded_network.allow_http)
+                let reactor_config = http.ClientReactorConfig.with_allow_private_ips(reactor_config, loaded_network.allow_private_ips)
+                provide { http.Client.Reactor(reactor_config) } {
                     std.sys.Stdio.eprintln("rainbowblood serve: http://127.0.0.1:${port} (config ${config_path})")
                     run_serve(port, config_path)
                 }

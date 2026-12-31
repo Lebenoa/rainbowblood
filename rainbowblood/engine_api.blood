@@ -553,8 +553,25 @@ pub fn run_engine_session_loop(command_ch: std.sync.Channel<EngineCommand>, even
                 engine_config_path = config_path.clone()
                 launch_overrides = overrides
                 apply_launch_overrides(mut config, launch_overrides)
-                if config.session_path.is_empty() && config.session_id.is_empty() {
-                    config.session_id = session_id_from_path("${engine_config_path}:${std.sys.Process.pid()}:${std.sys.Clock.now()}")
+                // Headless and bridge hosts (serve, the desktop GUI, tests) start with an
+                // empty session_path. Give them a fresh timestamped session like the TUI does,
+                // so their conversations persist into ~/.rainbowblood/sessions/<ts>/session.jsonl
+                // and show up in `rbb session list`. The journal writer creates the file lazily.
+                if config.session_path.is_empty() {
+                    let fresh_path = rainbowblood_fresh_session_path()
+                    if !fresh_path.is_empty() {
+                        let parent_ok: bool = try { rainbowblood_ensure_parent_dir(fresh_path.clone())?; true } catch { std.sys.IoError { .. } => false }
+                        if !parent_ok {
+                            failed = .Some("cannot create the session folder")
+                            engine_event(event_sink, Event.Error { message: "cannot create the session folder" })
+                            engine_event(event_sink, Event.Done)
+                            break()
+                        }
+                        config.session_path = fresh_path
+                    }
+                }
+                if config.session_id.is_empty() {
+                    config.session_id = session_id_from_path(if config.session_path.is_empty() { "${engine_config_path}:${std.sys.Process.pid()}:${std.sys.Clock.now()}" } else { config.session_path.clone() })
                 }
                 if model_override is .Some(value) {
                     config = Config.select_model(move config, value.clone())
@@ -694,7 +711,16 @@ pub fn run_engine_session_loop(command_ch: std.sync.Channel<EngineCommand>, even
                 if !started { continue() }
                 conversation.goal_continuations = 0u64
                 conversation.goal_last_activity = ""
+                let active_session_path = config.session_path.clone()
+                let active_session_id = config.session_id.clone()
                 config = engine_reload_config(engine_config_path.clone(), config)
+                // Reloading the config must not abandon the session the engine is
+                // writing to: keep the runtime session identity when the reloaded
+                // config file does not spell one out.
+                if !active_session_path.is_empty() {
+                    config.session_path = active_session_path.clone()
+                    config.session_id = active_session_id.clone()
+                }
                 apply_launch_overrides(mut config, launch_overrides)
                 let _ = engine_reconcile_prefix_identity(mut prefix_monitor, mut seen_model, mut seen_provider, config.clone())
                 let run = config.run_config()

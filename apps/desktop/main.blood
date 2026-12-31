@@ -199,12 +199,21 @@ fn run_desktop(config_path: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.
     }
 }
 
-pub fn main() -> u8 needs { std.sys.Env } {
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs } {
     let config_path = desktop.desktop_config_path()
     provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup } {
         provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live } {
             provide { tls.Unaudited } {
-                provide { http.Client.Reactor(http.ClientReactorConfig.default()) } {
+                // Fail-closed reactor: mirror the CLI and open http / private-ip
+                // providers when the loaded config allows them.
+                let loaded_network = match rainbowblood.load_layered_config(config_path.clone()) {
+                    .Ok(layered) => layered.effective.clone(),
+                    .Err(error) => { let _ = rainbowblood.ConfigLayerError.message(error); rainbowblood.Config.default() },
+                }
+                let reactor_config = http.ClientReactorConfig.default()
+                let reactor_config = http.ClientReactorConfig.with_allow_http(reactor_config, loaded_network.allow_http)
+                let reactor_config = http.ClientReactorConfig.with_allow_private_ips(reactor_config, loaded_network.allow_private_ips)
+                provide { http.Client.Reactor(reactor_config) } {
                     provide { ui.WindowHost } {
                         desktop.run_desktop(config_path)
                     }
