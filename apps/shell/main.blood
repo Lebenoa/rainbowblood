@@ -168,6 +168,7 @@ pub fn patch_model(mut s: shell.Chat, kind: u32, data: Vec<u8>) -> bool {
         let .Some(b) = decode_ok<shell.TurnStartedBody>(text) else { return false }
         s.running = true
         s.busy = true
+        s.turns = s.turns + 1u64
         s.model = b.model.clone()
         s.provider = b.provider.clone()
         shell.append_row(mut s, ROW_TURN, "→ ${b.model} · ${b.provider}")
