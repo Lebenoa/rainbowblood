@@ -79,6 +79,7 @@ pub struct Chat {
     pub key_env: str = "API_KEY"
     pub key_field: ui.TextField = ui.TextField {}
     pub key_status: str = ""
+    pub settings_open: bool = false
 }
 
 /// One message enum shared by every host: hosts simply never send the
@@ -95,6 +96,7 @@ pub enum Msg {
     KeySave
     KeyClear
     KeyField(ui.FieldChange)
+    SettingsToggle
 }
 
 /// Keep the transcript bounded: drop the oldest rows past 4000.
@@ -224,60 +226,130 @@ pub fn request_resume(mut s: shell.Chat, index: u64) {
     }
 }
 
+/// Truncate a long string for the settings modal, keeping the tail.
+pub fn clip(s: str, max: u64) -> str {
+    if s.len() <= max { return s.clone() }
+    if max <= 3u64 { return "…" }
+    let keep = max - 3u64
+    "…${s[s.len() - keep..s.len()]}"
+}
 /// Shared describe function: header, optional session list, scrollable
 /// transcript, composer row.
 pub fn draw(s: shell.Chat, mut v: ui.View<shell.Msg>) {
     let t = ui.Theme.dark()
-    let root = v.style(ui.Style { bg: .Some(t.bg), pad: ui.Insets.all(16.0) })
-    v.col("root", ui.Box { h: .Fill, gap: 8.0, style: root }) { mut v =>
-        v.key(ui.KeyIn.Enter, ui.Mods {}, shell.Msg.Send)
-        let title_st = v.style(ui.Style { color: .Some(t.accent) })
-        v.row("head", ui.Box { gap: 12.0 }) { mut v =>
-            v.text("title", "rainbowblood agent", title_st)
-            v.text("busy", if s.busy { "● working…" } else { "● ready" }, ui.StyleId.none())
-            if !s.session_title.is_empty() {
-                v.text("sess", "· ${s.session_title}", ui.StyleId.none())
+    v.stack("root", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        v.row("app", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+            // ---- Sidebar -----------------------------------------------
+            let side_st = v.style(ui.Style { bg: .Some(t.surface), pad: ui.Insets.all(12.0) })
+            v.col("sidebar", ui.Box { w: ui.Sizing.Fixed { pt: 224.0 }, h: .Fill, gap: 6.0, style: side_st }) { mut v =>
+                let brand_st = v.style(ui.Style { font: ui.Font.sized(17.0, ui.FACE_SEMIBOLD), color: .Some(t.accent) })
+                v.text("brand", "rainbowblood", brand_st)
+                let sub_st = v.style(ui.Style { font: ui.Font.sized(11.0, ui.FACE_REGULAR), color: .Some(t.muted) })
+                v.text("brand_sub", "agent console", sub_st)
+                let divider_st = v.style(ui.Style { bg: .Some(t.border) })
+                v.rect("head_div", ui.Box { w: .Fill, h: ui.Sizing.Fixed { pt: 1.0 }, style: divider_st })
+                v.spacer("head_gap", ui.Sizing.Fill, ui.Sizing.Fixed { pt: 4.0 })
+                let label_st = v.style(ui.Style { font: ui.Font.sized(10.5, ui.FACE_MEDIUM), color: .Some(t.muted) })
+                v.text("ws_label", "WORKSPACE", label_st)
+                let empty_st = v.style(ui.Style { bg: .Some(t.bg), pad: ui.Insets.all(10.0), radius: 8.0 })
+                v.col("ws_empty", ui.Box { w: .Fill, gap: 4.0, style: empty_st }) { mut v =>
+                    v.text("ws_title", "No workspace yet", ui.StyleId.none())
+                    let hint_st = v.style(ui.Style { font: ui.Font.sized(11.0, ui.FACE_REGULAR), color: .Some(t.muted) })
+                    v.text("ws_hint", "Sessions you open will appear here.", hint_st)
+                }
+                v.spacer("side_fill", ui.Sizing.Fill, ui.Sizing.Fill)
+                let key_line_st = v.style(ui.Style { font: ui.Font.sized(11.0, ui.FACE_REGULAR), color: .Some(t.muted) })
+                v.text("key_line", "key ${shell.clip(s.key_status, 30)}", key_line_st)
+                let btn_st = v.style(ui.Style { bg: .Some(t.surface), hover_bg: .Some(t.bg), border: .Some(t.border), border_w: 1.0, radius: 8.0 })
+                v.row("settings", ui.Box { w: .Fill, h: ui.Sizing.Fixed { pt: 28.0 }, style: btn_st, justify: ui.Justify.Center, align: ui.Align.Center }) { mut v =>
+                    v.text("settings_label", "⚙ Settings", ui.StyleId.none())
+                }
+                v.on_click(shell.Msg.SettingsToggle)
             }
-            v.text("turns", "· turns ${s.turns}", ui.StyleId.none())
-            v.button("keys", "Keys", shell.Msg.KeyToggle)
-        }
-        if s.key_open {
-            v.row("keys_panel", ui.Box { gap: 8.0 }) { mut v =>
-                v.text("key_env", "store api key under ${s.key_env}", ui.StyleId.none())
-                v.text("key_status", s.key_status, ui.StyleId.none())
-                v.text_field("key_in", "provider api key", s.key_field, ui.FieldSpec {}, |move c| shell.Msg.KeyField(move c))
-                v.button("key_save", "Save", shell.Msg.KeySave)
-                v.button("key_clear", "Clear", shell.Msg.KeyClear)
-            }
-        }
-        if !s.last_error.is_empty() {
-            v.text("err", "[err] ${s.last_error}", ui.StyleId.none())
-        }
-        if s.sessions.len() > 0u64 {
-            v.row("sessions", ui.Box { gap: 6.0 }) { mut v =>
-                let i = 0u64
-                while i < s.sessions.len() {
-                    let row = s.sessions[i].clone()
-                    v.button("session_${i}", row.title, shell.Msg.OutputSession { index: i })
-                    i += 1u64
+            // ---- Chat column -------------------------------------------
+            let root = v.style(ui.Style { pad: ui.Insets.all(16.0) })
+            v.col("main", ui.Box { w: .Fill, h: .Fill, gap: 8.0, style: root }) { mut v =>
+                v.key(ui.KeyIn.Enter, ui.Mods {}, shell.Msg.Send)
+                let title_st = v.style(ui.Style { color: .Some(t.accent) })
+                v.row("head", ui.Box { gap: 12.0 }) { mut v =>
+                    v.text("title", "rainbowblood agent", title_st)
+                    v.text("busy", if s.busy { "● working…" } else { "● ready" }, ui.StyleId.none())
+                    if !s.session_title.is_empty() {
+                        v.text("sess", "· ${s.session_title}", ui.StyleId.none())
+                    }
+                    v.text("turns", "· turns ${s.turns}", ui.StyleId.none())
+                }
+                if !s.last_error.is_empty() {
+                    v.text("err", "[err] ${s.last_error}", ui.StyleId.none())
+                }
+                if s.sessions.len() > 0u64 {
+                    v.row("sessions", ui.Box { gap: 6.0 }) { mut v =>
+                        let i = 0u64
+                        while i < s.sessions.len() {
+                            let row = s.sessions[i].clone()
+                            v.button("session_${i}", row.title, shell.Msg.OutputSession { index: i })
+                            i += 1u64
+                        }
+                    }
+                }
+                v.scroll("transcript", ui.Box { w: .Fill, h: .Fill, gap: 4.0 }) { mut v =>
+                    if s.kept.len() == 0u64 {
+                        v.text("empty", "Cold start. Ask the agent something below — e.g. explain this repo.", ui.StyleId.none())
+                    }
+                    let i = 0u64
+                    while i < s.kept.len() {
+                        shell.draw_row(mut v, i, s.kept[i].clone())
+                        i += 1u64
+                    }
+                }
+                v.row("composer", ui.Box { gap: 8.0 }) { mut v =>
+                    v.text_field("prompt", "Message the agent…", s.composer, ui.FieldSpec {}, |move c| shell.Msg.Field(move c))
+                    v.button("send", "Send", shell.Msg.Send)
+                    if s.busy {
+                        v.button("stop", "Stop", shell.Msg.Cancel)
+                    }
                 }
             }
         }
-        v.scroll("transcript", ui.Box { w: .Fill, h: .Fill, gap: 4.0 }) { mut v =>
-            if s.kept.len() == 0u64 {
-                v.text("empty", "Cold start. Ask the agent something below — e.g. \"explain this repo\".", ui.StyleId.none())
-            }
-            let i = 0u64
-            while i < s.kept.len() {
-                shell.draw_row(mut v, i, s.kept[i].clone())
-                i += 1u64
-            }
-        }
-        v.row("composer", ui.Box { gap: 8.0 }) { mut v =>
-            v.text_field("prompt", "Message the agent…", s.composer, ui.FieldSpec {}, |move c| shell.Msg.Field(move c))
-            v.button("send", "Send", shell.Msg.Send)
-            if s.busy {
-                v.button("stop", "Stop", shell.Msg.Cancel)
+        // ---- Settings modal --------------------------------------------
+        if s.settings_open {
+            let modal_st = v.style(ui.Style { overlay: true, bg: .Some(t.surface) })
+            v.col("settings_modal", ui.Box { w: .Fill, h: .Fill, justify: ui.Justify.Center, align: ui.Align.Center, style: modal_st }) { mut v =>
+                v.key(ui.KeyIn.Escape, ui.Mods {}, shell.Msg.SettingsToggle)
+                let card_st = v.style(ui.Style { bg: .Some(t.bg), border: .Some(t.border), border_w: 1.0, radius: 12.0, pad: ui.Insets.all(20.0) })
+                v.col("settings_card", ui.Box { w: ui.Sizing.Fixed { pt: 480.0 }, h: .Hug, gap: 10.0, style: card_st }) { mut v =>
+                    v.row("settings_head", ui.Box { gap: 8.0 }) { mut v =>
+                        let head_st = v.style(ui.Style { font: ui.Font.sized(15.0, ui.FACE_SEMIBOLD), color: .Some(t.accent) })
+                        v.text("settings_title", "Settings", head_st)
+                        v.spacer("settings_fill", ui.Sizing.Fill, ui.Sizing.Fixed { pt: 1.0 })
+                        let esc_st = v.style(ui.Style { font: ui.Font.sized(11.0, ui.FACE_REGULAR), color: .Some(t.muted) })
+                        v.text("esc_hint", "Esc closes", esc_st)
+                    }
+                    let divider_st = v.style(ui.Style { bg: .Some(t.border) })
+                    v.rect("card_div1", ui.Box { w: .Fill, h: ui.Sizing.Fixed { pt: 1.0 }, style: divider_st })
+                    let label_st = v.style(ui.Style { font: ui.Font.sized(10.5, ui.FACE_MEDIUM), color: .Some(t.muted) })
+                    v.text("gen_label", "GENERAL", label_st)
+                    v.text("row_title", "Session · ${shell.clip(s.session_title, 48)}", ui.StyleId.none())
+                    v.text("row_path", "Path · ${shell.clip(s.session_path, 52)}", ui.StyleId.none())
+                    v.text("row_run", if s.busy { "State · ● working…" } else { "State · idle" }, ui.StyleId.none())
+                    v.text("row_turns", "Turns · ${s.turns}", ui.StyleId.none())
+                    v.rect("card_div2", ui.Box { w: .Fill, h: ui.Sizing.Fixed { pt: 1.0 }, style: divider_st })
+                    v.text("key_label", "PROVIDER API KEY", label_st)
+                    v.text("key_status", s.key_status, ui.StyleId.none())
+                    v.row("key_edit", ui.Box { gap: 8.0 }) { mut v =>
+                        let env_st = v.style(ui.Style { font: ui.Font.sized(11.0, ui.FACE_MONO), color: .Some(t.muted) })
+                        v.text("key_env", "${s.key_env}", env_st)
+                        v.text_field("key_in", "provider api key", s.key_field, ui.FieldSpec {}, |move c| shell.Msg.KeyField(move c))
+                        v.button("key_save", "Save", shell.Msg.KeySave)
+                        v.button("key_clear", "Clear", shell.Msg.KeyClear)
+                    }
+                    let note_st = v.style(ui.Style { font: ui.Font.sized(10.5, ui.FACE_REGULAR), color: .Some(t.muted) })
+                    v.text("key_note", "Stored in ~/.rainbowblood/keys.json · the env var wins over the store.", note_st)
+                    v.rect("card_div3", ui.Box { w: .Fill, h: ui.Sizing.Fixed { pt: 1.0 }, style: divider_st })
+                    v.row("card_actions", ui.Box { gap: 8.0, justify: ui.Justify.End }) { mut v =>
+                        v.button("close", "Close", shell.Msg.SettingsToggle)
+                    }
+                }
             }
         }
     }
@@ -308,6 +380,7 @@ pub fn on(mut s: shell.Chat, move change: shell.Msg, move cmds: ui.Cmds<shell.Ms
         shell.Msg.KeyToggle => { s.key_open = !s.key_open }
         shell.Msg.KeySave => ()
         shell.Msg.KeyClear => ()
+        shell.Msg.SettingsToggle => { s.settings_open = !s.settings_open }
     }
     cmds.after(std.time.millis(16), shell.Msg.Pump)
     move cmds
@@ -329,7 +402,16 @@ test "shell chat renders its first frame headless" {
     assert h.core.presented == 1u64
 }
 
-test "shell renders the keys panel when open" {
+test "shell renders the sidebar and the settings modal over the chat" {
+    let t = shell.Chat { settings_open: true, key_status: "not set (env API_KEY or store)" }
+    let h = ui.Window.headless(.Dark)
+    let w = ui.Scene.open<shell.Msg>(32, 960.0, 640.0)
+    w.prefer(.Instant)
+    let k = w.step_with(t, mut h, ui.OutlineText {}, shell.draw)
+    assert !(k is .Idle)
+    assert h.core.presented == 1u64
+}
+test "shell renders with keys configured" {
     let t = shell.Chat { key_open: true, key_status: "stored (sk-p....78-z)", key_env: "API_KEY" }
     let h = ui.Window.headless(.Dark)
     let w = ui.Scene.open<shell.Msg>(32, 960.0, 640.0)
