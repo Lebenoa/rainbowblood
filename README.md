@@ -6,6 +6,8 @@
 
 > **Blood work** for your coding agent: a fast, local-first agent harness rewritten in Blood — same practical workflows as Oh My Pi (OMP), with a much smaller body count and a stronger pulse.
 
+> Forked from [neron82/bloodpi](https://github.com/neron82/bloodpi) — reimplemented from scratch in Blood; behavioral-parity reference: [OMP v19.8.12](https://github.com/can1357/oh-my-pi).
+
 rainbowblood is a behavioral-parity rewrite of OMP in the Blood language. It ships as one native binary, keeps its configuration and sessions under `~/.rainbowblood/`, and preserves OMP's everyday CLI, TUI, session, provider, profile, tool and agent workflows while cutting startup, memory and turn latency.
 
 Reference implementation: **OMP v19.8.12** (`omp/19.8.12`).
