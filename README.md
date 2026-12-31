@@ -1,9 +1,5 @@
 <p align="center">
-  <img src="assets/rainbowblood-banner.png" alt="rainbowblood — Crimson terminal launch banner" width="100%">
-</p>
-
-<p align="center">
-  <img src="assets/rainbowblood-logo.png" alt="rainbowblood logo" width="96">
+  <img src="assets/rainbowblood-logo.png" alt="rainbowblood logo" width="128">
 </p>
 
 # rainbowblood
@@ -210,7 +206,7 @@ rainbowblood/
 ├── debug_broker.py         # Python DAP broker for the debug tool
 ├── config.json             # generic default config (copy to ~/.rainbowblood/config.json)
 ├── config-examples/        # minimal-local + advanced-local examples, prompts/, instructions/
-├── assets/                 # README banner image
+├── assets/                 # rainbowblood logo
 ├── docs/                   # parity matrices, configuration guides, reports, verification
 ├── benchmarks/             # benchmark.py + results.json (OMP vs rainbowblood measurements)
 ├── LICENSE                 # MITNC-1.0 (MIT + NO CLAUDE)
