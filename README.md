@@ -2,6 +2,10 @@
   <img src="assets/rainbowblood-banner.png" alt="rainbowblood — Crimson terminal launch banner" width="100%">
 </p>
 
+<p align="center">
+  <img src="assets/rainbowblood-logo.png" alt="rainbowblood logo" width="96">
+</p>
+
 # rainbowblood
 
 > **Blood work** for your coding agent: a fast, local-first agent harness rewritten in Blood — same practical workflows as Oh My Pi (OMP), with a much smaller body count and a stronger pulse.
