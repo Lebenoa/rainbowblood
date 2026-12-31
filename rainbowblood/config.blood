@@ -385,6 +385,7 @@ pub fn config_merge_json_object_text(base: str, higher: str) -> str {
 pub enum ApiKeySource {
     KeyFile,
     EnvVar,
+    StoredKey,
     Missing,
 }
 
@@ -392,6 +393,7 @@ pub fn ApiKeySource.label(source: ApiKeySource) -> str {
     match source {
         .KeyFile => "key_file",
         .EnvVar => "env",
+        .StoredKey => "stored",
         .Missing => "missing",
     }
 }
@@ -692,9 +694,15 @@ pub fn Config.resolve_api_key_with_source(config: Config) -> ResolvedApiKey need
             return ResolvedApiKey { key: value, source: ApiKeySource.KeyFile }
         }
     }
-    let from_env = std.sys.Env.var(config.resolved_api_key_env()) ?? ""
+    let key_name = config.resolved_api_key_env()
+    let from_env = std.sys.Env.var(key_name.clone()) ?? ""
     if from_env.is_empty() {
-        ResolvedApiKey { key: "", source: ApiKeySource.Missing }
+        let from_store = key_store_get(key_name.clone())
+        if from_store.is_empty() {
+            ResolvedApiKey { key: "", source: ApiKeySource.Missing }
+        } else {
+            ResolvedApiKey { key: from_store, source: ApiKeySource.StoredKey }
+        }
     } else {
         ResolvedApiKey { key: from_env, source: ApiKeySource.EnvVar }
     }
@@ -2369,6 +2377,16 @@ test "api key cascade reports its source" {
         let no_key = Config { api_key_env: "DEFINITELY_UNSET_KEY", ..Config.default() }.resolve_api_key_with_source()
         assert no_key.key.is_empty()
         assert no_key.source is ApiKeySource.Missing
+        // a stored key satisfies api_key_env when neither file nor env provides it
+        std.sys.Env.Test.set("HOME", "/home/test")
+        key_store_set_at("/home/test/.rainbowblood/keys.json", "STORED_ONLY_KEY", "sk-stored-9012345678")?
+        let stored = Config { api_key_env: "STORED_ONLY_KEY", ..Config.default() }.resolve_api_key_with_source()
+        assert stored.key == "sk-stored-9012345678"
+        assert stored.source is ApiKeySource.StoredKey
+        // storing under a different name does not satisfy this config's env key
+        let still_missing = Config { api_key_env: "DEFINITELY_UNSET_KEY", ..Config.default() }.resolve_api_key_with_source()
+        assert still_missing.key.is_empty()
+        assert still_missing.source is ApiKeySource.Missing
         // an empty/whitespace-only key file falls through to the environment
         std.sys.Fs.write_atomic("/empty-key.txt", "   \n")?
         let empty_file = Config { api_key_env: "TEST_KEY_FALLBACK", api_key_file: "/empty-key.txt", ..Config.default() }

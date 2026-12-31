@@ -1,10 +1,11 @@
 namespace rainbowblood
 
-// Central state layout for Bloodpi:
+// Central state layout for rainbowblood:
 //
 //   ~/.rainbowblood/config.json                         global configuration
 //   ~/.rainbowblood/projects/<cwd-slug>/config.json    optional project layer
 //   ~/.rainbowblood/sessions/<timestamp>/session.jsonl per-session folder
+//   ~/.rainbowblood/keys.json                         provider API-key store
 //
 // All default configuration and session state lives under the home
 // directory, mirroring OMP's ~/.omp convention. Explicit `--config` /
@@ -12,7 +13,7 @@ namespace rainbowblood
 // automation and tests; nothing is created inside the project directory by
 // default.
 
-/// The Bloodpi state directory in the user's home (`$HOME/.rainbowblood`), or
+/// The rainbowblood state directory in the user's home (`$HOME/.rainbowblood`), or
 /// `""` when HOME is unset/empty. Never consults XDG variables.
 pub fn rainbowblood_home_dir() -> str needs { std.sys.Env } {
     let home = std.sys.Env.var("HOME") ?? ""

@@ -1,0 +1,130 @@
+namespace rainbowblood
+
+/// API-key store: a small JSON map of environment-variable-style key names to
+/// secret values at `~/.rainbowblood/keys.json` (mirroring OMP's stored-key
+/// surface). The engine resolves a provider key through the
+/// `Config.resolve_api_key_with_source` cascade with precedence
+/// api_key_file -> environment -> stored key, so every host (CLI, TUI, serve,
+/// desktop GUI) picks up a stored key without exporting it in the shell.
+/// Managed from `rbb keys`.
+@derive(std.Json)
+pub struct KeyStore {
+    pub keys: Map<str, str> = Map.new(),
+}
+
+const KEY_STORE_READ_MAX: u64 = 65536u64
+
+/// The keys file path: `$HOME/.rainbowblood/keys.json`, or `""` when HOME is
+/// unset (matching `rainbowblood_home_dir`).
+pub fn rainbowblood_keys_path() -> str needs { std.sys.Env } {
+    let home = rainbowblood_home_dir()
+    if home.is_empty() {
+        return ""
+    }
+    std.path.join(home, "keys.json")
+}
+
+/// Load a key store from an explicit path; any read/decode failure yields an
+/// empty store, so a missing or corrupt keys file behaves like no stored keys.
+pub fn key_store_load_at(path: str) -> KeyStore needs { std.sys.Fs } {
+    let decode: Option<KeyStore> = try {
+        let bytes = std.sys.Fs.read_regular_bounded(path.clone(), KEY_STORE_READ_MAX)?
+        let text = bytes.to_str()?
+        .Some(std.json.decode<KeyStore>(text)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+        std.Malformed { .. } => .None,
+        std.json.Bad { .. } => .None,
+    }
+    match decode {
+        .Some(store) => store,
+        .None => KeyStore {},
+    }
+}
+
+/// Persist a key store to an explicit path atomically.
+pub fn key_store_save_at(path: str, store: KeyStore) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    if path.is_empty() {
+        return
+    }
+    rainbowblood_ensure_parent_dir(path.clone())?
+    std.sys.Fs.write_atomic(path.clone(), std.json.encode_pretty(store))?
+}
+
+/// Look up one key at an explicit path; `""` when absent.
+pub fn key_store_get_at(path: str, name: str) -> str needs { std.sys.Fs } {
+    let store = key_store_load_at(path.clone())
+    match store.keys.lookup(name) {
+        .Some(value) => value.clone(),
+        .None => "",
+    }
+}
+
+/// Store or replace one key at an explicit path.
+pub fn key_store_set_at(path: str, name: str, value: str) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    let store = key_store_load_at(path.clone())
+    store.keys.insert(name.clone(), value.clone())
+    key_store_save_at(path, store)?
+}
+
+/// Delete one key at an explicit path; a missing key is a no-op.
+pub fn key_store_remove_at(path: str, name: str) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    let store = key_store_load_at(path.clone())
+    let _: Option<str> = store.keys.remove(name.clone())
+    key_store_save_at(path, store)?
+}
+
+/// The stored key names at an explicit path, in map order.
+pub fn key_store_names_at(path: str) -> Vec<str> needs { std.sys.Fs } {
+    let store = key_store_load_at(path.clone())
+    let names: Vec<str> = []
+    let keys = store.keys.keys_view()
+    let i = 0u64
+    while i < keys.len() {
+        names.push(keys[i].clone())
+        i += 1u64
+    }
+    names
+}
+
+/// Convenience facades at the default path. `Config.resolve_api_key_with_source`
+/// consults `key_store_get`, which is what makes a stored key satisfy
+/// `api_key_env` in every host.
+pub fn key_store_get(name: str) -> str needs { std.sys.Env, std.sys.Fs } {
+    key_store_get_at(rainbowblood_keys_path(), name)
+}
+
+pub fn key_store_set(name: str, value: str) -> () needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    key_store_set_at(rainbowblood_keys_path(), name, value)?
+}
+
+pub fn key_store_remove(name: str) -> () needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    key_store_remove_at(rainbowblood_keys_path(), name)?
+}
+
+pub fn key_store_names() -> Vec<str> needs { std.sys.Env, std.sys.Fs } {
+    key_store_names_at(rainbowblood_keys_path())
+}
+
+test "key store round-trips set, get, remove and names at an explicit path" {
+    provide { std.sys.Env.Test, std.sys.MemFs } {
+        let path = "/kb.json"
+        let value = "sk-test-1234567890-abcdef"
+        key_store_set_at(path, "API_KEY", value)?
+        assert key_store_get_at(path, "API_KEY") == value
+        let extra = "sk-another-lmnopqrstuv"
+        key_store_set_at(path, "ANOTHER", extra)?
+        let names = key_store_names_at(path)
+        assert names.len() == 2u64 && names.contains("API_KEY") && names.contains("ANOTHER")
+        key_store_remove_at(path, "API_KEY")?
+        assert key_store_get_at(path, "API_KEY").is_empty()
+        assert key_store_names_at(path).len() == 1u64
+    }
+}
+
+test "key store tolerates a missing keys file" {
+    provide { std.sys.Env.Test, std.sys.MemFs } {
+        assert key_store_get_at("/no-such-keys.json", "API_KEY").is_empty()
+        assert key_store_names_at("/no-such-keys.json").len() == 0u64
+    }
+}

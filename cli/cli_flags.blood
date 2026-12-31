@@ -57,6 +57,7 @@ pub enum CliCommand {
     Agents,
     Prompt,
     MigrateOmp,
+    Keys,
 }
 
 /// Maps one token onto a command, or `.None` for prompt text.
@@ -78,6 +79,7 @@ priv fn cli_command_from_token(token: str) -> Option<CliCommand> {
     if token == "agents" { return .Some(CliCommand.Agents) }
     if token == "prompt" { return .Some(CliCommand.Prompt) }
     if token == "migrate-omp" { return .Some(CliCommand.MigrateOmp) }
+    if token == "keys" { return .Some(CliCommand.Keys) }
     if token == "agent" { return .Some(CliCommand.Agent) }
     if token == "tui" { return .Some(CliCommand.Tui) }
     .None
