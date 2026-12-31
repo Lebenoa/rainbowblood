@@ -80,6 +80,9 @@ pub struct Chat {
     pub key_field: ui.TextField = ui.TextField {}
     pub key_status: str = ""
     pub settings_open: bool = false
+    pub spin: u64 = 0
+    pub model: str = ""
+    pub provider: str = ""
 }
 
 /// One message enum shared by every host: hosts simply never send the
@@ -165,6 +168,8 @@ pub fn patch_model(mut s: shell.Chat, kind: u32, data: Vec<u8>) -> bool {
         let .Some(b) = decode_ok<shell.TurnStartedBody>(text) else { return false }
         s.running = true
         s.busy = true
+        s.model = b.model.clone()
+        s.provider = b.provider.clone()
         shell.append_row(mut s, ROW_TURN, "→ ${b.model} · ${b.provider}")
     } else if kind == PATCH_STATUS {
         let .Some(b) = decode_ok<shell.MessageBody>(text) else { return false }
@@ -226,6 +231,12 @@ pub fn request_resume(mut s: shell.Chat, index: u64) {
     }
 }
 
+/// Braille busy-spinner frame for the header indicator.
+pub fn spin_glyph(tick: u64) -> str {
+    let frames = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"]
+    frames[tick % 10u64].clone()
+}
+
 /// Truncate a long string for the settings modal, keeping the tail.
 pub fn clip(s: str, max: u64) -> str {
     if s.len() <= max { return s.clone() }
@@ -251,11 +262,21 @@ pub fn draw(s: shell.Chat, mut v: ui.View<shell.Msg>) {
                 v.spacer("head_gap", ui.Sizing.Fill, ui.Sizing.Fixed { pt: 4.0 })
                 let label_st = v.style(ui.Style { font: ui.Font.sized(10.5, ui.FACE_MEDIUM), color: .Some(t.muted) })
                 v.text("ws_label", "WORKSPACE", label_st)
-                let empty_st = v.style(ui.Style { bg: .Some(t.bg), pad: ui.Insets.all(10.0), radius: 8.0 })
-                v.col("ws_empty", ui.Box { w: .Fill, gap: 4.0, style: empty_st }) { mut v =>
-                    v.text("ws_title", "No workspace yet", ui.StyleId.none())
-                    let hint_st = v.style(ui.Style { font: ui.Font.sized(11.0, ui.FACE_REGULAR), color: .Some(t.muted) })
-                    v.text("ws_hint", "Sessions you open will appear here.", hint_st)
+                let card_st = v.style(ui.Style { bg: .Some(t.bg), pad: ui.Insets.all(10.0), radius: 8.0 })
+                let hint_st = v.style(ui.Style { font: ui.Font.sized(11.0, ui.FACE_REGULAR), color: .Some(t.muted) })
+                if !s.session_title.is_empty() {
+                    v.col("ws_session", ui.Box { w: .Fill, gap: 4.0, style: card_st }) { mut v =>
+                        let now_st = v.style(ui.Style { font: ui.Font.sized(10.5, ui.FACE_MEDIUM), color: .Some(t.accent) })
+                        v.text("ws_now", "NOW", now_st)
+                        v.text("ws_title2", s.session_title, ui.StyleId.none())
+                        v.text("ws_path2", shell.clip(s.session_path, 26), hint_st)
+                        v.text("ws_turns", "· turns ${s.turns}", hint_st)
+                    }
+                } else {
+                    v.col("ws_empty", ui.Box { w: .Fill, gap: 4.0, style: card_st }) { mut v =>
+                        v.text("ws_title", "No workspace yet", ui.StyleId.none())
+                        v.text("ws_hint", "Sessions you open will appear here.", hint_st)
+                    }
                 }
                 v.spacer("side_fill", ui.Sizing.Fill, ui.Sizing.Fill)
                 let key_line_st = v.style(ui.Style { font: ui.Font.sized(11.0, ui.FACE_REGULAR), color: .Some(t.muted) })
@@ -273,11 +294,15 @@ pub fn draw(s: shell.Chat, mut v: ui.View<shell.Msg>) {
                 let title_st = v.style(ui.Style { color: .Some(t.accent) })
                 v.row("head", ui.Box { gap: 12.0 }) { mut v =>
                     v.text("title", "rainbowblood agent", title_st)
-                    v.text("busy", if s.busy { "● working…" } else { "● ready" }, ui.StyleId.none())
+                    v.text("busy", if s.busy { "● ${shell.spin_glyph(s.spin)} working…" } else { "● ready" }, ui.StyleId.none())
                     if !s.session_title.is_empty() {
                         v.text("sess", "· ${s.session_title}", ui.StyleId.none())
                     }
                     v.text("turns", "· turns ${s.turns}", ui.StyleId.none())
+                    if !s.model.is_empty() {
+                        let mod_st = v.style(ui.Style { font: ui.Font.sized(11.0, ui.FACE_MONO), color: .Some(t.muted) })
+                        v.text("model", "· ${s.model} · ${s.provider}", mod_st)
+                    }
                 }
                 if !s.last_error.is_empty() {
                     v.text("err", "[err] ${s.last_error}", ui.StyleId.none())
@@ -306,9 +331,11 @@ pub fn draw(s: shell.Chat, mut v: ui.View<shell.Msg>) {
                     v.text_field("prompt", "Message the agent…", s.composer, ui.FieldSpec {}, |move c| shell.Msg.Field(move c))
                     v.button("send", "Send", shell.Msg.Send)
                     if s.busy {
-                        v.button("stop", "Stop", shell.Msg.Cancel)
+                        v.button("stop", "■ Stop", shell.Msg.Cancel)
                     }
                 }
+                let comp_hint_st = v.style(ui.Style { font: ui.Font.sized(10.5, ui.FACE_REGULAR), color: .Some(t.muted) })
+                v.text("composer_hint", "Enter sends · Esc closes settings · ⚙ in the sidebar opens it", comp_hint_st)
             }
         }
         // ---- Settings modal --------------------------------------------
@@ -357,12 +384,15 @@ pub fn draw(s: shell.Chat, mut v: ui.View<shell.Msg>) {
 
 fn draw_row(mut v: ui.View<shell.Msg>, i: u64, row: shell.Row) {
     let t = ui.Theme.dark()
+    let small = v.style(ui.Style { font: ui.Font.sized(11.0, ui.FACE_REGULAR), color: .Some(t.muted) })
     let style = match row.kind {
-        ROW_USER | ROW_ERROR => v.style(ui.Style { color: .Some(t.accent) })
-        ROW_TOOL | ROW_TOOL_RESULT | ROW_STATUS | ROW_REASONING => v.style(ui.Style { color: .Some(t.muted) })
+        ROW_USER => v.style(ui.Style { color: .Some(t.accent) })
+        ROW_ERROR => v.style(ui.Style { color: .Some(t.accent) })
+        ROW_TURN | ROW_TOOL | ROW_TOOL_RESULT | ROW_STATUS | ROW_REASONING => small
         _ => ui.StyleId.none()
     }
-    v.text("r${i}", row.text, style)
+    let label = if row.kind == ROW_USER { "❯ ${row.text}" } else { row.text }
+    v.text("r${i}", label, style)
 }
 
 /// Shared update function usable by both hosts directly (web) or inside a
@@ -375,7 +405,7 @@ pub fn on(mut s: shell.Chat, move change: shell.Msg, move cmds: ui.Cmds<shell.Ms
         shell.Msg.Cancel => shell.cancel_request(mut s)
         shell.Msg.OutputSession { index } => shell.request_resume(mut s, index)
         shell.Msg.Patch { kind, data } => { let _ = shell.patch_model(mut s, kind, data) }
-        shell.Msg.Pump => ()
+        shell.Msg.Pump => { if s.busy { s.spin = s.spin + 1u64 } }
         shell.Msg.KeyField(change) => { let _ = s.key_field.apply_change(change) }
         shell.Msg.KeyToggle => { s.key_open = !s.key_open }
         shell.Msg.KeySave => ()
@@ -410,6 +440,43 @@ test "shell renders the sidebar and the settings modal over the chat" {
     let k = w.step_with(t, mut h, ui.OutlineText {}, shell.draw)
     assert !(k is .Idle)
     assert h.core.presented == 1u64
+}
+test "shell spin glyph cycles through braille frames" {
+    assert shell.spin_glyph(0) == "⠋"
+    assert shell.spin_glyph(1) == "⠙"
+    assert shell.spin_glyph(9) == "⠏"
+    assert shell.spin_glyph(10) == "⠋"
+}
+
+test "shell draws the current-session sidebar card" {
+    let t = shell.Chat { busy: true, spin: 4, session_title: "World", session_path: "/tmp/w" }
+    let h = ui.Window.headless(.Dark)
+    let w = ui.Scene.open<shell.Msg>(32, 960.0, 640.0)
+    w.prefer(.Instant)
+    let k = w.step_with(t, mut h, ui.OutlineText {}, shell.draw)
+    assert !(k is .Idle)
+    assert h.core.presented == 1u64
+}
+test "shell submit paints a chat-style user prefix" {
+    let t = shell.Chat {}
+    t.composer.set("hello")
+    let _ = shell.submit(mut t)
+    t.composer.set("world")
+    let _ = shell.submit(mut t)
+    assert t.kept.len() == 2u64
+    // draw runs headless with the prefixed rows
+    let h = ui.Window.headless(.Dark)
+    let w = ui.Scene.open<shell.Msg>(32, 960.0, 640.0)
+    w.prefer(.Instant)
+    let k = w.step_with(t, mut h, ui.OutlineText {}, shell.draw)
+    assert !(k is .Idle)
+}
+test "shell turn-started records model and provider" {
+    let t = shell.Chat {}
+    let _ = shell.patch_model(mut t, PATCH_TURN_STARTED, u8s(std.json.encode(shell.TurnStartedBody { model: "deepseek-v4", provider: "openai-compatible" })))
+    assert t.model == "deepseek-v4"
+    assert t.provider == "openai-compatible"
+    assert t.busy && t.running
 }
 test "shell renders with keys configured" {
     let t = shell.Chat { key_open: true, key_status: "stored (sk-p....78-z)", key_env: "API_KEY" }
