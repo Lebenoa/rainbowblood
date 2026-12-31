@@ -24,6 +24,16 @@ pub fn rainbowblood_keys_path() -> str needs { std.sys.Env } {
     std.path.join(home, "keys.json")
 }
 
+/// Mask a secret for display: `abcd....wxyz`, or `****` for short values.
+pub fn key_mask_text(value: str) -> str {
+    let len = value.len()
+    if len <= 8u64 {
+        return "****"
+    }
+    let head = value[0..4].clone()
+    let tail = value[len - 4u64..len].clone()
+    "${head}....${tail}"
+}
 /// Load a key store from an explicit path; any read/decode failure yields an
 /// empty store, so a missing or corrupt keys file behaves like no stored keys.
 pub fn key_store_load_at(path: str) -> KeyStore needs { std.sys.Fs } {

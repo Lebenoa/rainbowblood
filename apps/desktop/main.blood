@@ -66,11 +66,74 @@ fn native_tick(mut s: shell.Chat, events: std.sync.Channel<rainbowblood.Event>, 
         let _ = command_sink.try_send(rainbowblood.EngineCommand.Prompt { text: text })
     } else if cmd == "CANCEL" {
         let _ = command_sink.try_send(rainbowblood.EngineCommand.Cancel)
+    } else if cmd.starts_with("KEYSET\t") {
+        let rest = cmd["KEYSET\t".len()..].clone()
+        let tab = try { std.text.find(rest, "\t")? } catch { std.NotFound { .. } => rest.len() }
+        let name = rest[0..tab].clone()
+        let value = rest[tab + 1u64..].clone()
+        let _ = command_sink.try_send(rainbowblood.EngineCommand.KeysSet { name: name, value: value })
+    } else if cmd.starts_with("KEYRM\t") {
+        let name = cmd["KEYRM\t".len()..].clone()
+        let _ = command_sink.try_send(rainbowblood.EngineCommand.KeysRm { name: name })
     } else if cmd.starts_with("RESUME\t") {
         shell.append_row(mut s, shell.ROW_STATUS, "session resume is not wired in the desktop shell yet")
     }
 }
 
+/// The env-var name the config wants provider keys under (api_key_env);
+/// "API_KEY" when the config cannot be read.
+pub fn key_env_name(config_path: str) -> str needs { std.sys.Fs } {
+    let cfg: Option<rainbowblood.Config> = try { .Some(rainbowblood.load_config_file(config_path.clone())?) } catch { std.sys.IoError { .. } => .None, std.Malformed { .. } => .None, std.json.Bad { .. } => .None }
+    match cfg {
+        .Some(c) => if c.api_key_env.is_empty() { "API_KEY" } else { c.api_key_env.clone() }
+        .None => "API_KEY"
+    }
+}
+
+/// Which cascade leg currently supplies the key: env, stored, or none.
+pub fn key_status_text(env_name: str) -> str needs { std.sys.Env, std.sys.Fs } {
+    match std.sys.Env.var(env_name.clone()) {
+        .Some(_) => "from environment ${env_name}"
+        .None => {
+            let stored = rainbowblood.key_store_get(env_name.clone())
+            if stored.is_empty() {
+                "not set (env ${env_name} or store)"
+            } else {
+                "stored (${desktop.key_mask_text(stored)})"
+            }
+        },
+    }
+}
+
+/// Save a key into the store and report the outcome.
+pub fn key_save_text(env_name: str, value: str) -> str needs { std.sys.Env, std.sys.Fs } {
+    if value.is_empty() {
+        return "empty; nothing stored"
+    }
+    try {
+        rainbowblood.key_store_set(env_name.clone(), value.clone())?
+        "stored ${env_name} (${desktop.key_mask_text(value)})"
+    } catch { std.sys.IoError { .. } => "could not write the key store" }
+}
+
+/// Remove the stored key and report the outcome.
+pub fn key_clear_text(env_name: str) -> str needs { std.sys.Env, std.sys.Fs } {
+    try {
+        rainbowblood.key_store_remove(env_name.clone())?
+        "removed ${env_name} from the store"
+    } catch { std.sys.IoError { .. } => "could not write the key store" }
+}
+
+/// Mask a secret for display.
+fn key_mask_text(value: str) -> str {
+    let len = value.len()
+    if len <= 8u64 {
+        return "****"
+    }
+    let head = value[0..4].clone()
+    let tail = value[len - 4u64..len].clone()
+    "${head}....${tail}"
+}
 /// The config the engine should load: HARNESS_CONFIG_PATH, else the default
 /// global ~/.rainbowblood/config.json.
 fn desktop_config_path() -> str needs { std.sys.Env } {
@@ -94,6 +157,7 @@ fn run_desktop(config_path: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.
     let event_sink = events_ch.sink()
     let cancel_flag = std.sync.Atomic.new<u64>(0)
     let env = std.sys.Env.snapshot()
+    let key_env: str = desktop.key_env_name(config_path.clone())
     scope {
         let engine_task = fork {
             let task_patch: std.sys.EnvPatch = try { std.sys.EnvPatch.new().set("HARNESS_CONFIG_PATH", config_path.clone())? } catch { std.Malformed { .. } => std.sys.EnvPatch.new() }
@@ -105,7 +169,7 @@ fn run_desktop(config_path: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.
             true
         }
         let _ = command_sink.try_send(rainbowblood.EngineCommand.SessionStart { config_path: config_path.clone(), prompt: "", model_override: .None, provider_override: .None, overrides: rainbowblood.LaunchOverrides.empty() })
-        let state = shell.Chat { session_path: config_path.clone() }
+        let state = shell.Chat { session_path: config_path.clone(), key_status: desktop.key_status_text(key_env.clone()) }
         let code = ui.run("rainbowblood", 960.0, 640.0, move state, shell.draw, |mut s: shell.Chat, move msg: shell.Msg, move cmds: ui.Cmds<shell.Msg>| -> ui.Cmds<shell.Msg> {
             match move msg {
                 shell.Msg.Quit => { cmds.quit(); return move cmds }
@@ -115,6 +179,10 @@ fn run_desktop(config_path: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.
                 shell.Msg.Cancel => shell.cancel_request(mut s)
                 shell.Msg.Patch { kind, data } => { let _ = shell.patch_model(mut s, kind, data) }
                 shell.Msg.OutputSession { index } => shell.request_resume(mut s, index)
+                shell.Msg.KeyToggle => { s.key_open = !s.key_open; s.key_env = key_env.clone() }
+                shell.Msg.KeySave => { let value = s.key_field.value.clone(); if value.is_empty() { s.key_status = "empty; nothing stored" } else { s.pending_cmd = "KEYSET\t${s.key_env}\t${value}"; s.key_status = "storing…" } }
+                shell.Msg.KeyClear => { s.pending_cmd = "KEYRM\t${s.key_env}"; s.key_status = "removing…" }
+                shell.Msg.KeyField(change) => { let _ = s.key_field.apply_change(change) }
             }
             cmds.after(std.time.millis(16), shell.Msg.Pump)
             move cmds
@@ -181,6 +249,23 @@ test "desktop submit queues the prompt and native_tick ships it to the engine" {
     std.sync.Channel.release(move events_ch)
 }
 
+test "desktop key helpers report env, store and config-derived names" {
+    provide { std.sys.Env.Test, std.sys.MemFs } {
+        std.sys.Env.Test.set("HOME", "/home/test")
+        std.sys.Env.Test.set("PROVIDER_KEY", "sk-env-wxyz")
+        assert desktop.key_env_name("/no-cfg.json") == "API_KEY"
+        std.sys.Fs.write_atomic("/cfg.json", "{\"api_key_env\":\"PROVIDER_KEY\"}")?
+        assert desktop.key_env_name("/cfg.json") == "PROVIDER_KEY"
+        assert desktop.key_status_text("PROVIDER_KEY").starts_with("from environment")
+        let masked = desktop.key_save_text("STORED_ONLY", "sk-abcd1234wxyz")
+        assert masked.starts_with("stored STORED_ONLY (sk-a")
+        assert desktop.key_status_text("STORED_ONLY").starts_with("stored")
+        let cleared = desktop.key_clear_text("STORED_ONLY")
+        assert cleared.starts_with("removed")
+        assert desktop.key_status_text("STORED_ONLY").starts_with("not set")
+        assert desktop.key_save_text("STORED_ONLY", "").starts_with("empty")
+    }
+}
 test "desktop pump drains engine events into the shared model" {
     let command_ch = std.sync.Channel.unbounded<rainbowblood.EngineCommand>()
     let command_sink = command_ch.sink()

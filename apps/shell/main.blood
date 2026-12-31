@@ -75,6 +75,10 @@ pub struct Chat {
     pub last_error: str = ""
     pub sessions: Vec<shell.SessionInfo> = []
     pub pending_cmd: str = ""
+    pub key_open: bool = false
+    pub key_env: str = "API_KEY"
+    pub key_field: ui.TextField = ui.TextField {}
+    pub key_status: str = ""
 }
 
 /// One message enum shared by every host: hosts simply never send the
@@ -87,6 +91,10 @@ pub enum Msg {
     Pump
     Quit
     Patch { kind: u32, data: Vec<u8> }
+    KeyToggle
+    KeySave
+    KeyClear
+    KeyField(ui.FieldChange)
 }
 
 /// Keep the transcript bounded: drop the oldest rows past 4000.
@@ -231,6 +239,16 @@ pub fn draw(s: shell.Chat, mut v: ui.View<shell.Msg>) {
                 v.text("sess", "· ${s.session_title}", ui.StyleId.none())
             }
             v.text("turns", "· turns ${s.turns}", ui.StyleId.none())
+            v.button("keys", "Keys", shell.Msg.KeyToggle)
+        }
+        if s.key_open {
+            v.row("keys_panel", ui.Box { gap: 8.0 }) { mut v =>
+                v.text("key_env", "store api key under ${s.key_env}", ui.StyleId.none())
+                v.text("key_status", s.key_status, ui.StyleId.none())
+                v.text_field("key_in", "provider api key", s.key_field, ui.FieldSpec {}, |move c| shell.Msg.KeyField(move c))
+                v.button("key_save", "Save", shell.Msg.KeySave)
+                v.button("key_clear", "Clear", shell.Msg.KeyClear)
+            }
         }
         if !s.last_error.is_empty() {
             v.text("err", "[err] ${s.last_error}", ui.StyleId.none())
@@ -286,6 +304,10 @@ pub fn on(mut s: shell.Chat, move change: shell.Msg, move cmds: ui.Cmds<shell.Ms
         shell.Msg.OutputSession { index } => shell.request_resume(mut s, index)
         shell.Msg.Patch { kind, data } => { let _ = shell.patch_model(mut s, kind, data) }
         shell.Msg.Pump => ()
+        shell.Msg.KeyField(change) => { let _ = s.key_field.apply_change(change) }
+        shell.Msg.KeyToggle => { s.key_open = !s.key_open }
+        shell.Msg.KeySave => ()
+        shell.Msg.KeyClear => ()
     }
     cmds.after(std.time.millis(16), shell.Msg.Pump)
     move cmds
@@ -307,6 +329,15 @@ test "shell chat renders its first frame headless" {
     assert h.core.presented == 1u64
 }
 
+test "shell renders the keys panel when open" {
+    let t = shell.Chat { key_open: true, key_status: "stored (sk-p....78-z)", key_env: "API_KEY" }
+    let h = ui.Window.headless(.Dark)
+    let w = ui.Scene.open<shell.Msg>(32, 960.0, 640.0)
+    w.prefer(.Instant)
+    let k = w.step_with(t, mut h, ui.OutlineText {}, shell.draw)
+    assert !(k is .Idle)
+    assert h.core.presented == 1u64
+}
 test "shell submit echoes a user row and leaves the prompt in pending_cmd" {
     let t = shell.Chat {}
     let _ = t.composer.set("hello there")

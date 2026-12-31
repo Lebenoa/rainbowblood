@@ -64,6 +64,8 @@ pub enum EngineCommand {
     ThinkingOverride { full: bool }
    Cancel
    Stop
+    KeysSet { name: str, value: str }
+    KeysRm { name: str }
 }
 
 /// What one engine session produced. The frontend formats the final text
@@ -975,6 +977,28 @@ pub fn run_engine_session_loop(command_ch: std.sync.Channel<EngineCommand>, even
                if !started { continue() }
                if cancel_flag.load(.SeqCst) == ENGINE_TURN_ACTIVE {
                     cancel_flag.store(ENGINE_TURN_CANCELLED, .SeqCst)
+                }
+            },
+            EngineCommand.KeysSet { name, value } => {
+                if !started { continue() }
+                if value.is_empty() {
+                    engine_event(event_sink, Event.Status { text: "keys: empty value; nothing stored" })
+                    continue()
+                }
+                try {
+                    key_store_set(name.clone(), value.clone())?
+                    engine_event(event_sink, Event.Status { text: "stored ${name} (${rainbowblood.key_mask_text(value)})" })
+                } catch {
+                    std.sys.IoError { .. } => engine_event(event_sink, Event.Status { text: "keys: could not write ${rainbowblood_keys_path()}" }),
+                }
+            },
+            EngineCommand.KeysRm { name } => {
+                if !started { continue() }
+                try {
+                    key_store_remove(name.clone())?
+                    engine_event(event_sink, Event.Status { text: "removed ${name} from the store" })
+                } catch {
+                    std.sys.IoError { .. } => engine_event(event_sink, Event.Status { text: "keys: could not write ${rainbowblood_keys_path()}" }),
                 }
             },
             EngineCommand.Stop => {
