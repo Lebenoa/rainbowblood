@@ -343,7 +343,7 @@ pub fn draw(s: shell.Chat, mut v: ui.View<shell.Msg>) {
         }
         // ---- Settings modal --------------------------------------------
         if s.settings_open {
-            let modal_st = v.style(ui.Style { overlay: true, bg: .Some(t.surface) })
+            let modal_st = v.style(ui.Style { overlay: true, bg: .Some(ui.Color.from_rgb(0x000000u32, 0.55)) })
             v.col("settings_modal", ui.Box { w: .Fill, h: .Fill, justify: ui.Justify.Center, align: ui.Align.Center, style: modal_st }) { mut v =>
                 v.key(ui.KeyIn.Escape, ui.Mods {}, shell.Msg.SettingsToggle)
                 let card_st = v.style(ui.Style { bg: .Some(t.bg), border: .Some(t.border), border_w: 1.0, radius: 12.0, pad: ui.Insets.all(20.0) })
