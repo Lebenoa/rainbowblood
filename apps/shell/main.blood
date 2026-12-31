@@ -322,9 +322,11 @@ pub fn draw(s: shell.Chat, mut v: ui.View<shell.Msg>) {
                     if s.kept.len() == 0u64 {
                         v.text("empty", "Cold start. Ask the agent something below — e.g. explain this repo.", ui.StyleId.none())
                     }
+                    let n = s.kept.len()
                     let i = 0u64
-                    while i < s.kept.len() {
-                        shell.draw_row(mut v, i, s.kept[i].clone())
+                    while i < n {
+                        let ji = n - 1u64 - i
+                        shell.draw_row(mut v, ji, s.kept[ji].clone())
                         i += 1u64
                     }
                 }
@@ -479,6 +481,24 @@ test "shell turn-started records model and provider" {
     assert t.provider == "openai-compatible"
     assert t.busy && t.running
 }
+test "transcript renders newest-first so the tail is visible at the top" {
+    let t = shell.Chat {}
+    for i in 0u64..60u64 {
+        shell.append_row(mut t, ROW_ASSISTANT, "row ${i} of the transcript to overflow the viewport")
+    }
+    let h = ui.Window.headless(.Dark)
+    let w = ui.Scene.open<shell.Msg>(32, 960.0, 640.0)
+    w.prefer(.Instant)
+    let _ = w.step_with(t, mut h, ui.OutlineText {}, shell.draw)
+    let id = ui.key("root").child("app").child("main").child("transcript")
+    // Offset 0 (no engine scroll possible) must show the NEWEST row (r59), not the oldest.
+    let .Some(nr) = w.rect_of(id.child("r59")) else { assert false; return }
+    let .Some(or) = w.rect_of(id.child("r0")) else { assert false; return }
+    let .Some(sc) = w.rect_of(id) else { assert false; return }
+    assert ui.Rect.bottom(nr) <= ui.Rect.bottom(sc)
+    assert ui.Rect.bottom(or) > ui.Rect.bottom(nr)
+}
+
 test "shell renders with keys configured" {
     let t = shell.Chat { key_open: true, key_status: "stored (sk-p....78-z)", key_env: "API_KEY" }
     let h = ui.Window.headless(.Dark)
