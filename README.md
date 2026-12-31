@@ -22,31 +22,31 @@ Requirements: a Blood compiler (`blood` on `PATH`, or `$HOME/.blood/bin/blood`) 
 ```sh
 git clone https://github.com/neron82/rainbowblood.git
 cd rainbowblood
-blood build cli.main -o rainbowblood-cli   # builds the native CLI binary (engine + CLI split workspace)
-./rainbowblood-cli        # launches the TUI with defaults; no extra flags needed
-./rainbowblood-cli --cwd /path/to/project   # launch in a specific project directory
+blood build cli.main -o rbb   # builds the native CLI binary (engine + CLI split workspace)
+./rbb        # launches the TUI with defaults; no extra flags needed
+./rbb --cwd /path/to/project   # launch in a specific project directory
 ```
 
 The default launch is the interactive TUI. Common one-liners:
 
 ```sh
-./rainbowblood "fix the failing test"
-./rainbowblood --continue                 # resume the newest saved session
-./rainbowblood --resume PATH              # resume a session path or selector
-./rainbowblood --session=PATH             # OMP-compatible alias; long value flags accept "="
-./rainbowblood --print -o json "summarize README.md"
-./rainbowblood --print @README.md "summarize the attached file"
-./rainbowblood completions bash   # also: zsh, fish
-printf 'list the project files' | ./rainbowblood --print
-printf 'raw context' | ./rainbowblood --print "summarize the input"  # both reach one turn
-./rainbowblood --config config.json       # use the shipped generic config explicitly
+./rbb "fix the failing test"
+./rbb --continue                 # resume the newest saved session
+./rbb --resume PATH              # resume a session path or selector
+./rbb --session=PATH             # OMP-compatible alias; long value flags accept "="
+./rbb --print -o json "summarize README.md"
+./rbb --print @README.md "summarize the attached file"
+./rbb completions bash   # also: zsh, fish
+printf 'list the project files' | ./rbb --print
+printf 'raw context' | ./rbb --print "summarize the input"  # both reach one turn
+./rbb --config config.json       # use the shipped generic config explicitly
 ```
 
-Copy `config.json` to `~/.rainbowblood/config.json` (or pass `--config`) and replace the generic local placeholder endpoint/model/key names with your local setup. `config-examples/minimal-local.json` and `config-examples/advanced-local.json` show local-only and profiles/agents/task-profile setups; they load directly with `./rainbowblood config <path>`.
+Copy `config.json` to `~/.rainbowblood/config.json` (or pass `--config`) and replace the generic local placeholder endpoint/model/key names with your local setup. `config-examples/minimal-local.json` and `config-examples/advanced-local.json` show local-only and profiles/agents/task-profile setups; they load directly with `./rbb config <path>`.
 
 Bare launches accept `@path` arguments for UTF-8 text files (1 MiB total). A missing or unreadable attachment stops the launch before a provider request. Put a literal `@word` after `--` to pass it as prompt text instead.
 
-The binary is intentionally ignored by git; build it after cloning (`blood build cli.main -o rainbowblood-cli`) - a one-command transfusion from source to executable.
+The binary is intentionally ignored by git; build it after cloning (`blood build cli.main -o rbb`) - a one-command transfusion from source to executable.
 
 ## Blood work: measured speed
 
@@ -87,7 +87,7 @@ Current verification snapshot (current checkout):
 ```sh
 BLOOD_NO_VERDICT_CACHE=1 blood check   # ok
 BLOOD_TOOLCHAIN=0.0.28 BLOOD_NO_VERDICT_CACHE=1 blood test    # 1903/1906 passed (3 pre-existing bash-parity failures; 4 refused: interactive ccall)
-BLOOD_NO_VERDICT_CACHE=1 blood build cli.main -o rainbowblood-cli   # ok
+BLOOD_NO_VERDICT_CACHE=1 blood build cli.main -o rbb   # ok
 python3 tests/acceptance/cli_acceptance.py      # 68/68 passed
 python3 tests/acceptance/tui_pty_acceptance.py  # 64/64 passed
 python3 tests/acceptance/check_parity_integrity.py  # ok: 198 capability rows
@@ -120,19 +120,19 @@ Precedence (low → high): built-in defaults < global < project < explicit targe
 
 - **Profiles and agents**: `profiles[]` and `agents[]` are named, inheritable (`extends`) overlays validated against the same schema; `active_profile` / `default_agent` select them. Use `rainbowblood profile ...` and `rainbowblood agents ...` CLI verbs or `/profiles` and `/agents` in the TUI.
 - **Local providers first-class**: named providers, custom endpoints, API-key env/file references, Codex OAuth credential files, custom headers, multiple models per provider, aliases, context/output limits, reasoning effort, request params, retries and timeouts all live in the same config. The model selector is a collapsible provider/model tree (Up/Down to move, Left/Right or Tab to collapse/expand, Enter to descend) that live-refreshes rosters when the picker opens: the configured current provider is probed against `/v1/models` and implicit local engines are probed too, while other provider groups stay intact and a failed or empty probe never wipes the list. `/provider refresh` (or `/model refresh`) manually refreshes every configured provider plus implicit local engines. `/provider discover` persists local discovery results.
-- **Bulk model replacement**: `rainbowblood replace-model CONFIG_PATH FROM TO [--yes]` rewrites matching model references across profiles, agents, task profiles, compaction/advisor/subagent assignments and defaults, with preview and validation.
+- **Bulk model replacement**: `rbb replace-model CONFIG_PATH FROM TO [--yes]` rewrites matching model references across profiles, agents, task profiles, compaction/advisor/subagent assignments and defaults, with preview and validation.
 - **Advisor off by default**: global persistent switch; re-enable explicitly with `advisor ... on` or `settings set advisor_enabled true`.
 - **KV-aligned compaction (opt-in)**: set `compaction_kv_aligned` or `HARNESS_COMPACTION_KV_ALIGNED=1` to replay the live prompt/tool prefix for same-model compaction. Different compaction models and unsafe alignments retain the independent summarizer.
 - **Durable recovery**: interrupted empty requests retry within the retry budget. Tool recovery writes pending/start/completion journal records and refuses to repeat a started call without a complete result set.
 - **Structured subagents and jobs**: `outputSchema` validates a bounded JSON Schema subset for foreground and background tasks; `isolated: true` uses a detached Git worktree with explicit patch preservation/apply semantics. Enable the owner-scoped `jobs` tool with `jobs_enabled` or `HARNESS_JOBS_ENABLED=1`.
 - **Interactive settings**: `/settings` opens the OMP-style menu with page tabs, section sidebar, effective values, origin tags (`default`/`config`/`project`/`global`/`profile`/`env`), provenance block, and live search (`/` or start typing). `settings` and `settings-tui` provide the same operations from CLI / standalone TUI.
-- **Effective-config inspection**: `rainbowblood config PATH --provenance` prints layers, profile keys and per-setting origin codes with redacted credentials.
+- **Effective-config inspection**: `rbb config PATH --provenance` prints layers, profile keys and per-setting origin codes with redacted credentials.
 
 Full reference: `docs/CONFIGURATION_ARCHITECTURE.md`, `docs/CONFIGURATION_REFERENCE.md`, `docs/PROFILE_GUIDE.md`, `docs/OMP_MIGRATION_GUIDE.md`.
 
 ## Pumping through the veins: the TUI
 
-The default `./rainbowblood` launch opens a responsive interactive TUI with OMP's information flow and rainbowblood's visual identity:
+The default `./rbb` launch opens a responsive interactive TUI with OMP's information flow and rainbowblood's visual identity:
 
 - **Header**: brand, active model, provider, reasoning effort (when set), active profile, turn number, and KV-fill gauge with cache percentage.
 - **Composer**: focused blinking hardware cursor that follows caret-only moves (arrow/Home/End/word/vertical) immediately, multiline drafting with upward expansion/wrapping, `Enter` submit, `Shift+Enter`/`Alt+Enter`/`Ctrl+J` newline, prompt history (`Up`/`Down` from an empty draft, including multiline recalls, `Ctrl+P`/`Ctrl+N`, `Ctrl+R` search), `Tab` UNIX-style file/folder path completion (`src/ma` → `src/main.blood`, `~/Doc` → `~/Documents/`, `/etc/ho` → `/etc/hostname`; ambiguous prefixes extend to the longest common prefix and list candidates) plus `@path` mention completion, slash completion and slash-argument completion (Tab completes a command's argument vocabulary: model/provider/effort levels, session and task verbs), `Ctrl+B` session list, paste chips (`📄 #N`) preserving full text, kill-ring chords. Drag across draft text to select and copy via OSC 52; Ctrl+Shift+C copies again.
@@ -194,9 +194,9 @@ Full list with row-level evidence is in `docs/BEHAVIORAL_PARITY_MATRIX.md` and `
 Existing OMP users can preview and apply a semantic migration without touching OMP's files:
 
 ```sh
-rainbowblood migrate-omp --from ~/.omp                 # dry run; reports translated/omitted/ambiguous settings
-rainbowblood migrate-omp --from ~/.omp --apply         # write to ~/.rainbowblood/config.json
-rainbowblood migrate-omp --from ~/.omp --to PATH --force --apply
+rbb migrate-omp --from ~/.omp                 # dry run; reports translated/omitted/ambiguous settings
+rbb migrate-omp --from ~/.omp --apply         # write to ~/.rainbowblood/config.json
+rbb migrate-omp --from ~/.omp --to PATH --force --apply
 ```
 
 OMP files are read-only; providers, models, aliases, profiles, agent roles, prompts, tool/skill settings, compaction/advisor settings are translated or reported. Credentials are preserved securely or referenced by their existing source and redacted in reports/logs. See `docs/OMP_MIGRATION_GUIDE.md`.

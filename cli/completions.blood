@@ -25,11 +25,11 @@ pub fn completion_script(shell: str) -> Option<str> {
         COMPREPLY=( $(compgen -W "--help -h --version -v --config --cwd --model --provider --max-turns --system-prompt --append-system-prompt --profile --yolo --print -p --output -o --continue -c --resume -r --session --fork --export" -- "$cur") )
     fi
 }
-complete -F _rainbowblood_completions rainbowblood
+complete -F _rainbowblood_completions rbb
 "#)
     }
     if shell == "zsh" {
-        return .Some(r#"#compdef rainbowblood
+        return .Some(r#"#compdef rbb
 _rainbowblood_completions() {
     local -a commands flags
     commands=(agent tui tool stream turn bench session config settings settings-tui advisor replace-model providers profile agents prompt migrate-omp completions)
@@ -44,8 +44,8 @@ _rainbowblood_completions "$@"
 "#)
     }
     if shell == "fish" {
-        return .Some(r#"complete -c rainbowblood -f -a 'agent tui tool stream turn bench session config settings settings-tui advisor replace-model providers profile agents prompt migrate-omp completions'
-complete -c rainbowblood -f -a '--help -h --version -v --config --cwd --model --provider --max-turns --system-prompt --append-system-prompt --profile --yolo --print -p --output -o --continue -c --resume -r --session --fork --export'
+        return .Some(r#"complete -c rbb -f -a 'agent tui tool stream turn bench session config settings settings-tui advisor replace-model providers profile agents prompt migrate-omp completions'
+complete -c rbb -f -a '--help -h --version -v --config --cwd --model --provider --max-turns --system-prompt --append-system-prompt --profile --yolo --print -p --output -o --continue -c --resume -r --session --fork --export'
 "#)
     }
     .None
@@ -55,8 +55,8 @@ test "completion scripts cover commands and launch flags" {
     let bash = completion_script("bash")
     assert bash is .Some(script) && script.contains("agent") && script.contains("--config") && script.contains("complete -F")
     let zsh = completion_script("zsh")
-    assert zsh is .Some(script) && script.contains("#compdef rainbowblood") && script.contains("migrate-omp")
+    assert zsh is .Some(script) && script.contains("#compdef rbb") && script.contains("migrate-omp")
     let fish = completion_script("fish")
-    assert fish is .Some(script) && script.contains("complete -c rainbowblood") && script.contains("--resume")
+    assert fish is .Some(script) && script.contains("complete -c rbb") && script.contains("--resume")
     assert completion_script("powershell") is .None
 }

@@ -8,7 +8,7 @@ Current repository verification snapshot (current checkout), run against the fre
 cd /path/to/rainbowblood
 BLOOD_TOOLCHAIN=0.0.27 BLOOD_NO_VERDICT_CACHE=1 blood check   # ok: check
 BLOOD_TOOLCHAIN=0.0.27 BLOOD_NO_VERDICT_CACHE=1 blood test    # 1892 picked, 1884 passed, 4 failed, 4 refused (see below)
-BLOOD_TOOLCHAIN=0.0.28 BLOOD_NO_VERDICT_CACHE=1 blood build cli.main -o rainbowblood-cli   # ok: built cli.main -> rainbowblood-cli
+BLOOD_TOOLCHAIN=0.0.28 BLOOD_NO_VERDICT_CACHE=1 blood build cli.main -o rbb   # ok: built cli.main -> rainbowblood-cli
 ```
 
 The `.blood` test suite is inline in the source package (no external test fixtures required). `BLOOD_NO_VERDICT_CACHE=1` avoids stale verdict reuse when editing sources.

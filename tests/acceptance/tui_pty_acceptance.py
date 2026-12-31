@@ -31,7 +31,7 @@ ROOT = Path(__file__).resolve().parents[2]
 PKG = ROOT
 # Default to the repo binary; RAINBOWBLOOD_BIN lets a fresh build be tested
 # without overwriting the repository artifact.
-BIN = Path(os.environ.get("RAINBOWBLOOD_BIN") or (PKG / "rainbowblood-cli"))
+BIN = Path(os.environ.get("RAINBOWBLOOD_BIN") or (PKG / "rbb"))
 
 ANSI_RE = re.compile(
     r"\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[()][0-9A-Za-z]|\x1b[=>]"

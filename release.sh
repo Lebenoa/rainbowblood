@@ -13,7 +13,7 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 cd "$ROOT"
 
-OUT="${OUT:-rainbowblood-cli}"
+OUT="${OUT:-rbb}"
 OUT_DIR="$(dirname "$OUT")"
 if [ "$OUT_DIR" != "." ]; then
   mkdir -p "$OUT_DIR"

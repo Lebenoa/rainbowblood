@@ -2,32 +2,32 @@ namespace cli
 
 
 priv fn print_global_help() needs { std.sys.Stdio } fails { std.sys.IoError } {
-    std.sys.Stdio.write_out("usage: rainbowblood [PROMPT...]\n       rainbowblood [FLAGS] [PROMPT...]\n       rainbowblood <command> [ARGS...]\n\nLaunch flags (before the prompt or command):\n  --help, -h               show this help; <command> --help shows command help\n  --version, -v            print the version\n  --config PATH            target config file for the launch (print/agent/TUI)\n  --cwd DIR                select the workspace for a new or resumed agent session\n  --model ID               model override for headless runs (--print/agent)\n  --provider ID            provider kind override for headless runs\n  --max-turns N            override max_turns for this launch (0 = unlimited)\n  --system-prompt TEXT     override the base system prompt for this launch\n  --append-system-prompt TEXT  append to the system prompt for this launch\n  --profile NAME           override the default task profile for this launch\n  --yolo                   bypass approval prompts for this launch\n  --print, -p              headless one-shot run; prompt from PROMPT or stdin\n  --output text|json|ndjson\n                           headless output format (default text)\n  --continue, -c           resume the newest saved session\n  --resume, -r [SESSION]   resume a session path or listing id (newest if omitted)\n  --fork SESSION           fork a session, then launch on the fork\n  --export SESSION         export saved session Markdown and exit\n  --                       end of options; remaining tokens are prompt text\n\nCommands:\n  tui [CONFIG_PATH] [PROMPT]          interactive TUI\n  agent CONFIG_PATH [PROMPT]          one-shot agent run (PROMPT from stdin when omitted)\n  tool NAME JSON                      execute one tool call\n  stream                              render SSE frames read from stdin\n  turn                                execute one tool turn from a rainbowblood.Message on stdin\n  bench [--samples N]                 local microbench of harness hot paths (default 1000 samples)
+    std.sys.Stdio.write_out("usage: rbb [PROMPT...]\n       rbb [FLAGS] [PROMPT...]\n       rbb <command> [ARGS...]\n\nLaunch flags (before the prompt or command):\n  --help, -h               show this help; <command> --help shows command help\n  --version, -v            print the version\n  --config PATH            target config file for the launch (print/agent/TUI)\n  --cwd DIR                select the workspace for a new or resumed agent session\n  --model ID               model override for headless runs (--print/agent)\n  --provider ID            provider kind override for headless runs\n  --max-turns N            override max_turns for this launch (0 = unlimited)\n  --system-prompt TEXT     override the base system prompt for this launch\n  --append-system-prompt TEXT  append to the system prompt for this launch\n  --profile NAME           override the default task profile for this launch\n  --yolo                   bypass approval prompts for this launch\n  --print, -p              headless one-shot run; prompt from PROMPT or stdin\n  --output text|json|ndjson\n                           headless output format (default text)\n  --continue, -c           resume the newest saved session\n  --resume, -r [SESSION]   resume a session path or listing id (newest if omitted)\n  --fork SESSION           fork a session, then launch on the fork\n  --export SESSION         export saved session Markdown and exit\n  --                       end of options; remaining tokens are prompt text\n\nCommands:\n  tui [CONFIG_PATH] [PROMPT]          interactive TUI\n  agent CONFIG_PATH [PROMPT]          one-shot agent run (PROMPT from stdin when omitted)\n  tool NAME JSON                      execute one tool call\n  stream                              render SSE frames read from stdin\n  turn                                execute one tool turn from a rainbowblood.Message on stdin\n  bench [--samples N]                 local microbench of harness hot paths (default 1000 samples)
   completions <bash|zsh|fish>        print a shell completion script\n  session list [DIR]                  list saved sessions\n  session resume DIR [ID]             print a saved session\n  session new DIR [TITLE]             create a session\n  session fork SRC DEST               fork a session journal\n  session rename PATH TITLE           rename a session title\n  session delete PATH                 delete a session journal\n  session history PATH                print complete JSONL records without filtering, validated before output\n  session export PATH                 export a session to Markdown\n  session pack PATH OUT               pack a session into a portable bundle\n  session unpack BUNDLE [DIR]         unpack a bundle into DIR\n  session move SRC DIR                copy a session journal into DIR\n  session moved PATH LABEL            mark a session as moved to LABEL\n  session import-claude JSONL [DIR]   import a Claude transcript into DIR\n  config PATH                         print the effective config as JSON\n  settings CONFIG_PATH <list|get|set|reset> [ID] [VALUE]\n                                      inspect and edit settings\n  settings-tui CONFIG_PATH            interactive settings editor\n  advisor CONFIG_PATH <on|off|status> advisor switch and status\n  replace-model CONFIG_PATH FROM TO [--yes]\n                                      preview or apply a model migration\n  providers CONFIG_PATH discover [--save]\n                                      discover local models\n  profile [CONFIG_PATH] <list|show|use|create|set|delete|duplicate|validate>\n                                      manage user configuration profiles\n  agents [CONFIG_PATH] <list|show|create|set|delete|duplicate|validate>\n                                      manage agent role profiles\n  prompt [CONFIG_PATH] [--sections] [--json]\n                                      print the assembled system prompt\n  migrate-omp [--from DIR] [--to CONFIG_PATH] [--apply] [--force]\n                                      translate OMP config into rainbowblood config\n\nConfig discovery (defaults < global < project < launch target < active profile/agent chain < HARNESS_* env < launch flags; scalars replace, objects deep-merge, named collections merge by id/name, other arrays replace):\n  built-in defaults < global file ($$HOME/.rainbowblood/config.json) < project\n  layer ($$HOME/.rainbowblood/projects/<cwd-slug>/config.json, slug from $$PWD) <\n  the launch target (--config, HARNESS_CONFIG_PATH, or a command CONFIG_PATH\n  argument) < HARNESS_* environment variables.\n  Missing global/project files are inert; a malformed layer fails closed.\n  XDG variables are never consulted.\n\nInside the TUI, type /help for slash commands, /model for the model picker,\n/provider for providers and local presets, /settings for settings, /sessions\nfor session browsing, /tasks for background subagents, /roles for model-role\nrouting, /profiles for configuration profiles, and /profile for task-profile\nmodel assignment.\n\nExit codes: 0 success, 1 runtime/I/O error, 2 usage error.")?
 }
 
 priv fn print_command_help(command: CliCommand) needs { std.sys.Stdio } fails { std.sys.IoError } {
     let text: str = match command {
-        .Help => "usage: rainbowblood [PROMPT...]\n\nSee --help for the full launch-flag and command reference.",
-        .Tool => "usage: rainbowblood tool NAME JSON\n\nRuns one tool call and prints the ToolResult as JSON.",
-        .Stream => "usage: rainbowblood stream\n\nReads SSE frames from stdin and prints the rendered stream text.",
-        .Turn => "usage: rainbowblood turn\n\nReads one rainbowblood.Message as JSON from stdin, executes its tool turn, and prints\nthe AgentTurn as JSON.",
-        .Bench => "usage: rainbowblood bench [--samples N | --journal]\n\nRuns the built-in local microbench workloads (SSE parsing, transcript window,\nprefix guard) and prints one plain-text row per workload: median ns/op, total\niterations, total milliseconds, and a deterministic checksum.\n\n--samples N sets the timed batches per workload (default 1000, bounded\n1..100000). This is a local microbench of harness-internal code paths, not a\nmodel/provider throughput benchmark — an intentional deviation from OMP's\nbench command, which measures a live provider.\n\n--journal compares full and cached appends on short and long synthetic\njournals in a temporary directory.",
-        .Completions => "usage: rainbowblood completions <bash|zsh|fish>\n\nPrints a shell completion script generated from rainbowblood's command and flag inventory.",
-        .Session => "usage: rainbowblood session <subcommand> ...\n\n  session list [DIR]                 list saved sessions, newest first\n  session resume DIR [ID]            print a saved session conversation\n  session new DIR [TITLE]            create a new session journal\n  session fork SRC DEST              fork a session journal\n  session rename PATH TITLE          rename a session title\n  session delete PATH                delete a session journal\n  session history PATH               print complete JSONL records without filtering, validated before output\n  session export PATH                export a session to Markdown\n  session pack PATH OUT              pack a session into a portable bundle\n  session unpack BUNDLE [DIR]        unpack a bundle into DIR (default cwd)\n  session move SRC DIR               copy a session journal into DIR\n  session moved PATH LABEL           mark a session as moved to LABEL\n  session import-claude JSONL [DIR]  import a Claude transcript into DIR\n  session PATH [MESSAGE]             print or append to one session file",
-        .Config => "usage: rainbowblood config PATH\n\nPrints the effective config (global/project/target layers plus env) as JSON.",
-        .Settings => "usage: rainbowblood settings CONFIG_PATH <list|get|set|reset> [ID] [VALUE]\n\n  list [--advanced]                  list settings (origin: default/config/project/global/profile/env)\n  get ID                             print one setting value\n  set ID VALUE                       write one setting value\n  reset ID                           restore the default value",
-        .SettingsTui => "usage: rainbowblood settings-tui CONFIG_PATH\n\nOpens the interactive settings editor.",
-        .Advisor => "usage: rainbowblood advisor CONFIG_PATH <on|off|status>\n\nShows or persists the advisor switch and its resolved model.",
-        .ReplaceModel => "usage: rainbowblood replace-model CONFIG_PATH FROM TO [--yes]\n\nPreviews, or with --yes applies, a global model rename in the config file.",
-        .Providers => "usage: rainbowblood providers CONFIG_PATH <discover|refresh> [--save]\n\nDiscovers local models or refreshes every configured provider; --save persists them into the config file.",
-        .Agent => "usage: rainbowblood agent CONFIG_PATH [PROMPT]\n\nRuns one headless agent turn. PROMPT comes from stdin when omitted.\nGlobal launch flags (--model, --provider, --output) apply before the command.",
-        .Tui => "usage: rainbowblood tui [CONFIG_PATH] [PROMPT]\n\nOpens the interactive TUI. --config PATH also selects the config file.",
-        .Profile => "usage: rainbowblood profile [CONFIG_PATH] <list|show NAME|use NAME|create NAME [--extends BASE] [--settings JSON]|set NAME SETTING VALUE|delete NAME|duplicate SRC DEST|validate>\n\nManage first-class user configuration profiles stored in the canonical config.",
-        .Agents => "usage: rainbowblood agents [CONFIG_PATH] <list|show NAME|create NAME [--extends BASE] [--settings JSON]|set NAME SETTING VALUE|delete NAME|duplicate SRC DEST|validate>\n\nManage reusable agent role profiles (provider/model/prompt/tool/runtime settings).",
-        .Prompt => "usage: rainbowblood prompt [CONFIG_PATH] [--sections] [--json]\n\nPrint the assembled system prompt. --sections lists base/append/context/skills/memory/total byte contributions.",
-        .MigrateOmp => "usage: rainbowblood migrate-omp [--from DIR] [--to CONFIG_PATH] [--apply] [--force]\n\nTranslate supported OMP configuration into rainbowblood's canonical JSON config. Dry-run by default; --apply writes atomically. --force overwrites an existing target config. An explicit --from must name an existing directory. Existing OMP files are never modified.",
-        .None => "usage: rainbowblood [PROMPT...]\n\nSee --help for the full launch-flag and command reference.",
+        .Help => "usage: rbb [PROMPT...]\n\nSee --help for the full launch-flag and command reference.",
+        .Tool => "usage: rbb tool NAME JSON\n\nRuns one tool call and prints the ToolResult as JSON.",
+        .Stream => "usage: rbb stream\n\nReads SSE frames from stdin and prints the rendered stream text.",
+        .Turn => "usage: rbb turn\n\nReads one rainbowblood.Message as JSON from stdin, executes its tool turn, and prints\nthe AgentTurn as JSON.",
+        .Bench => "usage: rbb bench [--samples N | --journal]\n\nRuns the built-in local microbench workloads (SSE parsing, transcript window,\nprefix guard) and prints one plain-text row per workload: median ns/op, total\niterations, total milliseconds, and a deterministic checksum.\n\n--samples N sets the timed batches per workload (default 1000, bounded\n1..100000). This is a local microbench of harness-internal code paths, not a\nmodel/provider throughput benchmark — an intentional deviation from OMP's\nbench command, which measures a live provider.\n\n--journal compares full and cached appends on short and long synthetic\njournals in a temporary directory.",
+        .Completions => "usage: rbb completions <bash|zsh|fish>\n\nPrints a shell completion script generated from rbb's command and flag inventory.",
+        .Session => "usage: rbb session <subcommand> ...\n\n  session list [DIR]                 list saved sessions, newest first\n  session resume DIR [ID]            print a saved session conversation\n  session new DIR [TITLE]            create a new session journal\n  session fork SRC DEST              fork a session journal\n  session rename PATH TITLE          rename a session title\n  session delete PATH                delete a session journal\n  session history PATH               print complete JSONL records without filtering, validated before output\n  session export PATH                export a session to Markdown\n  session pack PATH OUT              pack a session into a portable bundle\n  session unpack BUNDLE [DIR]        unpack a bundle into DIR (default cwd)\n  session move SRC DIR               copy a session journal into DIR\n  session moved PATH LABEL           mark a session as moved to LABEL\n  session import-claude JSONL [DIR]  import a Claude transcript into DIR\n  session PATH [MESSAGE]             print or append to one session file",
+        .Config => "usage: rbb config PATH\n\nPrints the effective config (global/project/target layers plus env) as JSON.",
+        .Settings => "usage: rbb settings CONFIG_PATH <list|get|set|reset> [ID] [VALUE]\n\n  list [--advanced]                  list settings (origin: default/config/project/global/profile/env)\n  get ID                             print one setting value\n  set ID VALUE                       write one setting value\n  reset ID                           restore the default value",
+        .SettingsTui => "usage: rbb settings-tui CONFIG_PATH\n\nOpens the interactive settings editor.",
+        .Advisor => "usage: rbb advisor CONFIG_PATH <on|off|status>\n\nShows or persists the advisor switch and its resolved model.",
+        .ReplaceModel => "usage: rbb replace-model CONFIG_PATH FROM TO [--yes]\n\nPreviews, or with --yes applies, a global model rename in the config file.",
+        .Providers => "usage: rbb providers CONFIG_PATH <discover|refresh> [--save]\n\nDiscovers local models or refreshes every configured provider; --save persists them into the config file.",
+        .Agent => "usage: rbb agent CONFIG_PATH [PROMPT]\n\nRuns one headless agent turn. PROMPT comes from stdin when omitted.\nGlobal launch flags (--model, --provider, --output) apply before the command.",
+        .Tui => "usage: rbb tui [CONFIG_PATH] [PROMPT]\n\nOpens the interactive TUI. --config PATH also selects the config file.",
+        .Profile => "usage: rbb profile [CONFIG_PATH] <list|show NAME|use NAME|create NAME [--extends BASE] [--settings JSON]|set NAME SETTING VALUE|delete NAME|duplicate SRC DEST|validate>\n\nManage first-class user configuration profiles stored in the canonical config.",
+        .Agents => "usage: rbb agents [CONFIG_PATH] <list|show NAME|create NAME [--extends BASE] [--settings JSON]|set NAME SETTING VALUE|delete NAME|duplicate SRC DEST|validate>\n\nManage reusable agent role profiles (provider/model/prompt/tool/runtime settings).",
+        .Prompt => "usage: rbb prompt [CONFIG_PATH] [--sections] [--json]\n\nPrint the assembled system prompt. --sections lists base/append/context/skills/memory/total byte contributions.",
+        .MigrateOmp => "usage: rbb migrate-omp [--from DIR] [--to CONFIG_PATH] [--apply] [--force]\n\nTranslate supported OMP configuration into rainbowblood's canonical JSON config. Dry-run by default; --apply writes atomically. --force overwrites an existing target config. An explicit --from must name an existing directory. Existing OMP files are never modified.",
+        .None => "usage: rbb [PROMPT...]\n\nSee --help for the full launch-flag and command reference.",
     }
     std.sys.Stdio.write_out("${text}\n")?
 }
@@ -533,7 +533,7 @@ priv fn profile_reference_error(config: rainbowblood.Config, id: str, value: str
 
 priv fn run_settings_cli(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
     if args.len() < 3 {
-        std.sys.Stdio.eprintln("usage: rainbowblood settings CONFIG_PATH <list|get|set|reset> [ID] [VALUE]")
+        std.sys.Stdio.eprintln("usage: rbb settings CONFIG_PATH <list|get|set|reset> [ID] [VALUE]")
         return 2
     }
     let path = args[1].clone()
@@ -657,7 +657,7 @@ priv fn print_advisor_status(config: rainbowblood.Config) -> () needs { std.sys.
 
 priv fn run_advisor_cli(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError } {
     if args.len() < 3 || args.len() > 4 {
-        std.sys.Stdio.eprintln("usage: rainbowblood advisor CONFIG_PATH <on|off|status>")
+        std.sys.Stdio.eprintln("usage: rbb advisor CONFIG_PATH <on|off|status>")
         return 2
     }
     let path = args[1].clone()
@@ -672,7 +672,7 @@ priv fn run_advisor_cli(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Stdio
         return 0
     }
     if action != "on" && action != "off" {
-        std.sys.Stdio.eprintln("usage: rainbowblood advisor CONFIG_PATH <on|off|status>")
+        std.sys.Stdio.eprintln("usage: rbb advisor CONFIG_PATH <on|off|status>")
         return 2
     }
     let config = try { rainbowblood.load_config_file(path.clone())? } catch {
@@ -693,7 +693,7 @@ priv fn run_advisor_cli(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Stdio
 
 priv fn run_replace_model_cli(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
     if args.len() < 4 || args.len() > 5 {
-        std.sys.Stdio.eprintln("usage: rainbowblood replace-model CONFIG_PATH FROM TO [--yes]")
+        std.sys.Stdio.eprintln("usage: rbb replace-model CONFIG_PATH FROM TO [--yes]")
         return 2
     }
     let path = args[1].clone()
@@ -734,7 +734,7 @@ priv fn run_replace_model_cli(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.s
 priv fn run_providers_cli(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock, http.Client } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
     let refresh = args.len() >= 3u64 && args[2] == "refresh"
     if args.len() < 3 || args.len() > 4 || (args[2] != "discover" && args[2] != "refresh") {
-        std.sys.Stdio.eprintln("usage: rainbowblood providers CONFIG_PATH <discover|refresh> [--save]")
+        std.sys.Stdio.eprintln("usage: rbb providers CONFIG_PATH <discover|refresh> [--save]")
         return 2
     }
     let path = args[1].clone()
@@ -972,7 +972,7 @@ priv fn run_profiles_cli(args: Vec<str>, agent_mode: bool) -> u8 needs { std.sys
     let (config_path, cursor) = profile_args_config(args.clone())
     let noun = if agent_mode { "agent" } else { "user" }
     if args.len() <= cursor {
-        std.sys.Stdio.eprintln("usage: rainbowblood ${if agent_mode { "agents" } else { "profile" }} [CONFIG_PATH] <list|show NAME|use NAME|create NAME [--extends BASE] [--settings JSON]|set NAME KEY VALUE|delete NAME|duplicate SRC DEST|validate>")
+        std.sys.Stdio.eprintln("usage: rbb ${if agent_mode { "agents" } else { "profile" }} [CONFIG_PATH] <list|show NAME|use NAME|create NAME [--extends BASE] [--settings JSON]|set NAME KEY VALUE|delete NAME|duplicate SRC DEST|validate>")
         return 2
     }
     let op = args[cursor].clone()
@@ -1054,10 +1054,10 @@ priv fn run_profiles_cli(args: Vec<str>, agent_mode: bool) -> u8 needs { std.sys
     }
     if op == "use" {
         if agent_mode {
-            std.sys.Stdio.eprintln("usage: rainbowblood agents has no 'use'; set active agent with: settings CONFIG set default_agent NAME")
+            std.sys.Stdio.eprintln("usage: rbb agents has no 'use'; set active agent with: settings CONFIG set default_agent NAME")
             return 2
         }
-        if rest.len() != 1u64 { std.sys.Stdio.eprintln("usage: rainbowblood profile use NAME"); return 2 }
+        if rest.len() != 1u64 { std.sys.Stdio.eprintln("usage: rbb profile use NAME"); return 2 }
         let config = match profile_load_for_edit(config_path.clone()) {
             .Ok(value) => value,
             .Err(message) => { std.sys.Stdio.eprintln("harness: ${message}"); return 1 },
@@ -1281,7 +1281,7 @@ priv fn run_prompt_cli(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Stdio,
         } else if token == "--json" {
             as_json = true
         } else if token.starts_with("-") {
-            std.sys.Stdio.eprintln("usage: rainbowblood prompt [CONFIG_PATH] [--sections] [--json]")
+            std.sys.Stdio.eprintln("usage: rbb prompt [CONFIG_PATH] [--sections] [--json]")
             return 2
         } else {
             config_path = token
@@ -1350,7 +1350,7 @@ priv fn run_config_cli(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Stdio,
         if token == "--provenance" || token == "--effective" {
             provenance = true
         } else if token.starts_with("-") {
-            std.sys.Stdio.eprintln("usage: rainbowblood config [CONFIG_PATH] [--provenance]")
+            std.sys.Stdio.eprintln("usage: rbb config [CONFIG_PATH] [--provenance]")
             return 2
         } else {
             config_path = token
@@ -1442,7 +1442,7 @@ priv fn run_migrate_omp_cli(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.S
             cursor += 2u64
             continue()
         } else if token.starts_with("-") {
-            std.sys.Stdio.eprintln("usage: rainbowblood migrate-omp [--from DIR] [--to CONFIG_PATH] [--apply] [--force]")
+            std.sys.Stdio.eprintln("usage: rbb migrate-omp [--from DIR] [--to CONFIG_PATH] [--apply] [--force]")
             return 2
         } else {
             source_root = token
@@ -1565,14 +1565,14 @@ priv fn run_cli() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.
     }
     if args[0] == "completions" {
         if args.len() != 2 {
-            std.sys.Stdio.eprintln("usage: rainbowblood completions <bash|zsh|fish>")
+            std.sys.Stdio.eprintln("usage: rbb completions <bash|zsh|fish>")
             return 2
         }
         return run_completions_cli(args[1].clone())?
     }
     if args[0] == "tool" {
         if args.len() < 3 {
-            std.sys.Stdio.eprintln("usage: rainbowblood tool NAME JSON")
+            std.sys.Stdio.eprintln("usage: rbb tool NAME JSON")
             return 2
         }
         let call = rainbowblood.ToolCall { id: "cli", name: args[1].clone(), arguments: args[2].clone() }
@@ -1609,7 +1609,7 @@ priv fn run_cli() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.
     if args[0] == "session" {
         if args.len() >= 2 && args[1] == "new" {
             if args.len() < 3 {
-                std.sys.Stdio.eprintln("usage: rainbowblood session new DIR [TITLE]")
+                std.sys.Stdio.eprintln("usage: rbb session new DIR [TITLE]")
                 return 2
             }
             let raw_stamp = std.time.format_rfc3339(std.time.Timestamp { ns: std.time.wall_ns() })
@@ -1635,7 +1635,7 @@ priv fn run_cli() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.
         }
         if args.len() >= 2 && args[1] == "fork" {
             if args.len() != 4 {
-                std.sys.Stdio.eprintln("usage: rainbowblood session fork SRC_PATH DEST_PATH")
+                std.sys.Stdio.eprintln("usage: rbb session fork SRC_PATH DEST_PATH")
                 return 2
             }
             let raw_stamp = std.time.format_rfc3339(std.time.Timestamp { ns: std.time.wall_ns() })
@@ -1661,7 +1661,7 @@ priv fn run_cli() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.
         }
         if args.len() >= 2 && args[1] == "rename" {
             if args.len() < 4 {
-                std.sys.Stdio.eprintln("usage: rainbowblood session rename PATH TITLE")
+                std.sys.Stdio.eprintln("usage: rbb session rename PATH TITLE")
                 return 2
             }
             let raw_stamp = std.time.format_rfc3339(std.time.Timestamp { ns: std.time.wall_ns() })
@@ -1688,7 +1688,7 @@ priv fn run_cli() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.
         }
         if args.len() >= 2 && args[1] == "delete" {
             if args.len() != 3 {
-                std.sys.Stdio.eprintln("usage: rainbowblood session delete PATH")
+                std.sys.Stdio.eprintln("usage: rbb session delete PATH")
                 return 2
             }
             let deleted: Option<bool> = try {
@@ -1720,7 +1720,7 @@ priv fn run_cli() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.
         }
         if args.len() >= 2 && args[1] == "history" {
             if args.len() != 3 {
-                std.sys.Stdio.eprintln("usage: rainbowblood session history PATH")
+                std.sys.Stdio.eprintln("usage: rbb session history PATH")
                 return 2
             }
             let path = args[2]
@@ -1744,7 +1744,7 @@ priv fn run_cli() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.
         }
         if args.len() >= 2 && args[1] == "export" {
             if args.len() != 3 {
-                std.sys.Stdio.eprintln("usage: rainbowblood session export PATH")
+                std.sys.Stdio.eprintln("usage: rbb session export PATH")
                 return 2
             }
             let exported: Option<str> = try {
@@ -1762,7 +1762,7 @@ priv fn run_cli() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.
         }
         if args.len() >= 2 && args[1] == "pack" {
             if args.len() != 4 {
-                std.sys.Stdio.eprintln("usage: rainbowblood session pack PATH OUT")
+                std.sys.Stdio.eprintln("usage: rbb session pack PATH OUT")
                 return 2
             }
             let packed: Option<rainbowblood.SessionBundlePackResult> = try {
@@ -1788,7 +1788,7 @@ priv fn run_cli() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.
         }
         if args.len() >= 2 && args[1] == "unpack" {
             if args.len() < 3 || args.len() > 4 {
-                std.sys.Stdio.eprintln("usage: rainbowblood session unpack BUNDLE [DIR]")
+                std.sys.Stdio.eprintln("usage: rbb session unpack BUNDLE [DIR]")
                 return 2
             }
             let dest = if args.len() == 4 { args[3].clone() } else { "." }
@@ -1823,7 +1823,7 @@ priv fn run_cli() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.
         }
         if args.len() >= 2 && args[1] == "move" {
             if args.len() != 4 {
-                std.sys.Stdio.eprintln("usage: rainbowblood session move SRC DIR")
+                std.sys.Stdio.eprintln("usage: rbb session move SRC DIR")
                 return 2
             }
             let relocated: Option<str> = try {
@@ -1851,7 +1851,7 @@ priv fn run_cli() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.
         }
         if args.len() >= 2 && args[1] == "moved" {
             if args.len() != 4 {
-                std.sys.Stdio.eprintln("usage: rainbowblood session moved PATH LABEL")
+                std.sys.Stdio.eprintln("usage: rbb session moved PATH LABEL")
                 return 2
             }
             let raw_stamp = std.time.format_rfc3339(std.time.Timestamp { ns: std.time.wall_ns() })
@@ -1882,7 +1882,7 @@ priv fn run_cli() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.
         }
         if args.len() >= 2 && args[1] == "import-claude" {
             if args.len() < 3 || args.len() > 4 {
-                std.sys.Stdio.eprintln("usage: rainbowblood session import-claude JSONL [DIR]")
+                std.sys.Stdio.eprintln("usage: rbb session import-claude JSONL [DIR]")
                 return 2
             }
             let dest = if args.len() == 4 { args[3].clone() } else { "." }
@@ -1913,7 +1913,7 @@ priv fn run_cli() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.
         }
         if args.len() >= 2 && args[1] == "list" {
             if args.len() > 3 {
-                std.sys.Stdio.eprintln("usage: rainbowblood session list [DIR]")
+                std.sys.Stdio.eprintln("usage: rbb session list [DIR]")
                 return 2
             }
             let dir = if args.len() == 3 {
@@ -1939,7 +1939,7 @@ priv fn run_cli() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.
                 return 0
             }
             if args.len() != 4 {
-                std.sys.Stdio.eprintln("usage: rainbowblood session resume DIR [ID]")
+                std.sys.Stdio.eprintln("usage: rbb session resume DIR [ID]")
                 return 2
             }
             let row: Option<rainbowblood.SessionListingRow> = rainbowblood.resolve_session(args[2].clone(), args[3].clone())?
@@ -1952,7 +1952,7 @@ priv fn run_cli() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.
             return 0
         }
         if args.len() < 2 {
-            std.sys.Stdio.eprintln("usage: rainbowblood session PATH [MESSAGE] | session <list|resume|new|fork|rename|delete|export|pack|unpack|move|moved|import-claude> ...")
+            std.sys.Stdio.eprintln("usage: rbb session PATH [MESSAGE] | session <list|resume|new|fork|rename|delete|export|pack|unpack|move|moved|import-claude> ...")
             return 2
         }
         let lease: Option<std.sys.Fs.Lock> = if args.len() == 3u64 { rainbowblood.acquire_session_lease(args[1])? } else { .None }
@@ -2009,7 +2009,7 @@ priv fn run_cli() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.
     }
     if args[0] == "agent" {
         if args.len() < 2 || args.len() > 3 {
-            std.sys.Stdio.eprintln("usage: rainbowblood agent CONFIG_PATH [PROMPT]")
+            std.sys.Stdio.eprintln("usage: rbb agent CONFIG_PATH [PROMPT]")
             return 2
         }
         let prompt_text: Option<str> = if args.len() == 3 {
@@ -2060,7 +2060,7 @@ priv fn run_cli() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.
 priv fn run_settings_tui_cli() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys, std.os.Libc, std.os.ExitCleanup } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
     let args = std.os.args()
     if args.len() != 2 {
-        std.sys.Stdio.eprintln("usage: rainbowblood settings-tui CONFIG_PATH")
+        std.sys.Stdio.eprintln("usage: rbb settings-tui CONFIG_PATH")
         return 2
     }
     // Any malformed layer fails closed before the editor opens.
@@ -2341,7 +2341,7 @@ priv fn parse_bench_command_args(args: Vec<str>) -> Result<u64, str> {
 /// throughput claims (see bench.blood).
 priv fn run_completions_cli(shell: str) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
     let .Some(script) = completion_script(shell) else {
-        std.sys.Stdio.eprintln("usage: rainbowblood completions <bash|zsh|fish>")
+        std.sys.Stdio.eprintln("usage: rbb completions <bash|zsh|fish>")
         return 2
     }
     std.sys.Stdio.write_out(script)?
@@ -2503,7 +2503,7 @@ priv fn dispatch_cli(parsed: CliLaunch) -> u8 needs { std.sys.Env, std.sys.Stdio
             cursor = cursor + 1u64
         }
         if positional.len() > 2u64 {
-            std.sys.Stdio.eprintln("usage: rainbowblood tui [CONFIG_PATH] [PROMPT]")
+            std.sys.Stdio.eprintln("usage: rbb tui [CONFIG_PATH] [PROMPT]")
             return 2
         }
         if parsed.config_path is .Some(_) && positional.len() >= 1u64 {
@@ -2529,7 +2529,7 @@ priv fn dispatch_cli(parsed: CliLaunch) -> u8 needs { std.sys.Env, std.sys.Stdio
             .Some(value) => value,
             .None => {
                 if command_args.len() < 1u64 {
-                    std.sys.Stdio.eprintln("usage: rainbowblood agent CONFIG_PATH [PROMPT]")
+                    std.sys.Stdio.eprintln("usage: rbb agent CONFIG_PATH [PROMPT]")
                     return 2
                 }
                 command_args[0u64].clone()
@@ -2567,7 +2567,7 @@ priv fn dispatch_cli(parsed: CliLaunch) -> u8 needs { std.sys.Env, std.sys.Stdio
     }
     if parsed.command is .Completions {
         if parsed.command_args.len() != 1u64 {
-            std.sys.Stdio.eprintln("usage: rainbowblood completions <bash|zsh|fish>")
+            std.sys.Stdio.eprintln("usage: rbb completions <bash|zsh|fish>")
             return 2
         }
         try {
@@ -2832,7 +2832,7 @@ test "CLI usage is available without arguments" {
     provide { std.sys.Env.Test, std.sys.Stdio.Capture, std.sys.Fs.Empty, std.sys.Process.Test, std.sys.Clock.Live, std.tasks.PoolTasks, http.Client.Stub(.empty()) } {
         assert run_cli()? == 0
         let output = std.sys.Stdio.Capture.stdout_text()?
-        assert output.starts_with("usage: rainbowblood [PROMPT...]\n")
+        assert output.starts_with("usage: rbb [PROMPT...]\n")
         assert output.contains("--continue") && output.contains("--resume")
         assert output.contains("/tasks") && output.contains("/provider")
         // Every routed command is discoverable from the global help.
@@ -3817,7 +3817,7 @@ test "bench command help prints usage" {
     provide { std.sys.Stdio.Capture } {
         print_command_help(CliCommand.Bench)?
         let output = std.sys.Stdio.Capture.stdout_text()?
-        assert output.contains("usage: rainbowblood bench [--samples N | --journal]")
+        assert output.contains("usage: rbb bench [--samples N | --journal]")
         assert output.contains("local microbench")
     }
 }
@@ -3887,7 +3887,7 @@ test "command help prints per-command usage" {
     provide { std.sys.Stdio.Capture } {
         print_command_help(CliCommand.Tool)?
         let output = std.sys.Stdio.Capture.stdout_text()?
-        assert output.contains("usage: rainbowblood tool NAME JSON")
+        assert output.contains("usage: rbb tool NAME JSON")
         print_command_help(CliCommand.Session)?
         let output2 = std.sys.Stdio.Capture.stdout_text()?
         assert output2.contains("session fork SRC DEST")
