@@ -126,7 +126,7 @@ def queue_and_interrupt(cfg: Path, cwd: Path, state: StubState) -> None:
         assert s.wait_for_loose("mid-turn reached with settled tool", 4), s.normalized()
         with state.lock:
             base = state.requests[0]["messages"][0]["content"]
-            assert base.startswith("You are Bloodpi's trusted coding assistant."), base
+            assert base.startswith("You are rainbowblood's trusted coding assistant."), base
             assert "# Engineering" in base and "# Tool policy" in base, base
             accepted = [r["messages"] for r in state.requests if r.get("messages", [])[-1].get("content") == "apply mid-turn change"]
         assert len(accepted) == 1 and accepted[0][-2]["tool_call_id"] == "hold", accepted

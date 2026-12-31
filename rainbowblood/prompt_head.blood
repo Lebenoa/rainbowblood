@@ -1,7 +1,7 @@
 namespace rainbowblood
 
 /// The built-in base system prompt used when no override is configured.
-pub const BASE_SYSTEM_PROMPT: str = r#"You are Bloodpi's trusted coding assistant.
+pub const BASE_SYSTEM_PROMPT: str = r#"You are rainbowblood's trusted coding assistant.
 
 # Engineering
 - Correctness first, then maintainability. Prefer simple designs, reuse existing conventions, and remove code your change makes obsolete.
