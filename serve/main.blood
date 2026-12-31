@@ -418,7 +418,7 @@ test "serve api routes respond via TestServer" {
     defer std.sync.Sink.release(move command_sink)
     defer std.sync.Channel.release(move command_ch)
     provide { std.sys.MemFs, std.sys.Env.Test } {
-        let state_path = "/tmp/rainbowblood-serve-test-state.json"
+        let state_path = "/tmp/rbb-serve-test-state.json"
         let _ = try { rainbowblood.rainbowblood_ensure_parent_dir(state_path.clone())? } catch { std.sys.IoError { .. } => () }
         try { std.sys.Fs.write_atomic(state_path, std.json.encode(StateBody { path: "/p/1" }))? } catch { std.sys.IoError { .. } => () }
         provide { Bridge(command_sink, state_path, "web/static"), http.SseHub.None } {

@@ -11,7 +11,7 @@ __pycache__/
 *.exp
 *.o
 *.obj
-/rainbowblood-serve
+/rbb-serve
 
 /web/static/surface.wasm
 /web/out/
