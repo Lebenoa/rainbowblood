@@ -1,200 +1,21 @@
 namespace web
 
-// ── model ────────────────────────────────────────────────────────────────────
-
-/// Chat web app for the rainbowblood serve bridge.
+/// Web (wasm) host for the shared rainbowblood chat shell (apps/shell).
 /// Exposes the ui.web surface contract (open/close/step/edit + read planes)
-/// plus web_patch (engine events in) and web_drain (outbound commands out).
-struct ChatMessage {
-    role: u8 = 0
-    text: str = ""
-}
-
-struct SessionInfo {
-    id: str = ""
-    title: str = ""
-}
-
-struct Model {
-    messages: Vec<ChatMessage> = Vec.new()
-    input: str = ""
-    pending_cmd: str = ""
-    path: str = ""
-    title: str = "Untitled session"
-    running: bool = false
-    turns: u64 = 0
-    last_error: str = ""
-    sessions: Vec<SessionInfo> = Vec.new()
-}
-
-enum Msg {
-    Input { text: str }
-    Send
-    OutputSession { index: u64 }
-    Patch { kind: u32, data: Vec<u8> }
-}
-
-// ── event payloads mirrored from the serve member ───────────────────────────
-
-@derive(std.Json)
-pub struct StateBody { pub path: str = "", pub title: str = "", pub running: bool = false, pub turns: u64 = 0, pub last_error: str = "" }
-
-@derive(std.Json)
-pub struct DeltaBody { pub delta: str = "" }
-
-@derive(std.Json)
-pub struct MessageBody { pub message: str = "" }
-
-@derive(std.Json)
-pub struct SessionRowBody { pub id: str = "", pub title: str = "", pub timestamp: str = "", pub cwd: str = "" }
-
-@derive(std.Json)
-pub struct ToolCallBody { pub id: str = "", pub name: str = "", pub arguments: str = "" }
-
-@derive(std.Json)
-pub struct SessionChangedBody { pub path: str = "", pub title: str = "", pub resumed: bool = false }
-
-// ── message list helpers ────────────────────────────────────────────────────
-
-fn append_line(mut s: Model, role: u8, text: str) {
-    s.messages.push(ChatMessage { role, text: text.clone() })
-}
-
-/// Streams `delta` onto the last message when its role matches, else appends.
-fn stream_into(mut s: Model, role: u8, delta: str) {
-    let last = try { s.messages.pop()? } catch { std.NotFound { .. } => { append_line(mut s, role, delta); return } }
-    if last.role == role {
-        s.messages.push(ChatMessage { role, text: "${last.text}${delta}" })
-    } else {
-        s.messages.push(last)
-        append_line(mut s, role, delta)
-    }
-}
-
-fn decode_ok<T: std.Json>(text: str) -> Option<T> {
-    try { .Some(std.json.decode<T>(text)?) } catch { std.json.Bad { .. } => .None }
-}
-
-fn patch_model(mut s: Model, kind: u32, data: Vec<u8>) -> bool {
-    let text = std.text.from_utf8_slice(data) ?? ""
-    if kind == 1u32 {
-        // text delta — assistant stream
-        let .Some(b) = decode_ok<DeltaBody>(text) else { return false }
-        stream_into(mut s, 1u8, b.delta)
-    } else if kind == 2u32 {
-        // done — nothing to store (state carries running)
-        let _ = text
-    } else if kind == 3u32 {
-        // session list
-        let .Some(rows) = decode_ok<Vec<SessionRowBody>>(text) else { return false }
-        s.sessions.clear()
-        for row in rows {
-            s.sessions.push(SessionInfo { id: row.id.clone(), title: row.title.clone() })
-        }
-    } else if kind == 4u32 {
-        // engine state
-        let .Some(st) = decode_ok<StateBody>(text) else { return false }
-        s.path = st.path
-        s.title = st.title
-        s.running = st.running
-        s.turns = st.turns
-        s.last_error = st.last_error
-    } else if kind == 5u32 {
-        // error
-        let .Some(b) = decode_ok<MessageBody>(text) else { return false }
-        append_line(mut s, 1u8, "[error] ${b.message}")
-    } else if kind == 6u32 {
-        // reasoning delta
-        let .Some(b) = decode_ok<DeltaBody>(text) else { return false }
-        stream_into(mut s, 2u8, b.delta)
-    } else if kind == 7u32 {
-        // tool call
-        let .Some(b) = decode_ok<ToolCallBody>(text) else { return false }
-        append_line(mut s, 3u8, "[tool] ${b.name} ${b.arguments}")
-    } else if kind == 8u32 {
-        // turn started
-        s.running = true
-    } else if kind == 9u32 {
-        // status
-        let .Some(b) = decode_ok<MessageBody>(text) else { return false }
-        append_line(mut s, 1u8, "[status] ${b.message}")
-    } else if kind == 10u32 {
-        // session changed
-        let .Some(b) = decode_ok<SessionChangedBody>(text) else { return false }
-        s.path = b.path
-        s.title = b.title
-    }
-    true
-}
-
-// ── draw ─────────────────────────────────────────────────────────────────────
-
-pub fn draw(s: Model, mut v: ui.View<Msg>) {
-    v.key(.Enter, ui.Mods {}, Msg.Send)
-    let base = v.style(ui.Style { pad: ui.Insets.all(12.0) })
-    v.col("app", ui.Box { style: base, w: ui.Sizing.Fill, h: ui.Sizing.Fill }, |mut v| {
-        let status = if s.running { "running" } else { "idle" }
-    v.label("${s.title} · ${status} · turns ${s.turns}")
-        if s.last_error.len() > 0 { v.label("[err] ${s.last_error}") }
-        if s.sessions.len() > 0 {
-            v.col("sessions", ui.Box { w: ui.Sizing.Fill, gap: 4.0 }, |mut v| {
-                for i in 0..s.sessions.len() {
-                    let row = s.sessions[i]
-                    v.button("session_${i}", row.title, Msg.OutputSession { index: i })
-                }
-            })
-        }
-        v.scroll("log", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Fill }, |mut v| {
-            for i in 0..s.messages.len() {
-                let m = s.messages[i]
-                v.label(m.text)
-            }
-        })
-        v.row("composer", ui.Box { w: ui.Sizing.Fill, gap: 6.0 }, |mut v| {
-            v.field("prompt", "Message", s.input, ui.FieldSpec {}, |move text| Msg.Input { text })
-            v.button("send", "Send", Msg.Send)
-        })
-    })
-}
-
-// ── on ───────────────────────────────────────────────────────────────────────
-
-pub fn on(mut s: Model, move change: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
-    match change {
-        Msg.Input { text } => {
-            s.input = text
-        }
-        Msg.Send => {
-            if s.input.len() > 0 && s.pending_cmd.len() == 0 {
-                s.pending_cmd = "PROMPT\t${s.input}"
-                s.input = ""
-            }
-        }
-        Msg.OutputSession { index } => {
-            if index < s.sessions.len() {
-                let id = s.sessions[index].id.clone()
-                s.pending_cmd = "RESUME\t${id}"
-            }
-        }
-        Msg.Patch { kind, data } => {
-            patch_model(mut s, kind, data)
-        }
-    }
-    cmds
-}
-
-// ── surface state box ────────────────────────────────────────────────────────
-
+/// plus web_patch (engine/SSE events in) and web_drain (commands out). The
+/// page-side JS (web/static/js/*) drives the surface and talks to the serve
+/// bridge; all chat logic lives in shell, so native and web stay identical.
+/// Surface state box: the shared shell model + the ui.web surface.
 struct State {
-    model: Model
-    surface: ui.web.Surface<Msg>
+    chat: shell.Chat
+    surface: ui.web.Surface<shell.Msg>
 }
 
 @export("open_surface")
 pub fn open_surface(width: f32, height: f32, reduced: bool) -> u64 {
     std.hot.box_new<State>(State {
-        model: Model {}
-        surface: ui.web.Surface.open<Msg>(width, height, reduced)
+        chat: shell.Chat {}
+        surface: ui.web.Surface.open<shell.Msg>(width, height, reduced)
     })
 }
 
@@ -207,7 +28,7 @@ pub fn close_surface(handle: u64) -> bool {
 pub fn step_surface(handle: u64, now_ns: u64, kind: u32, mods: u32, a: i32, b: i32, mut header: [u32]) -> u32 {
     let .Some(s) = std.hot.try_box_take<State>(handle) else { return 0u32 }
     defer { std.hot.box_put<State>(handle, move s) }
-    let h = s.surface.step_with(mut s.model, now_ns, kind, mods, a, b, draw, on)
+    let h = s.surface.step_with(mut s.chat, now_ns, kind, mods, a, b, shell.draw, shell.on)
     ui.web.write_header(h, mut header)
 }
 
@@ -215,7 +36,7 @@ pub fn step_surface(handle: u64, now_ns: u64, kind: u32, mods: u32, a: i32, b: i
 pub fn edit_surface(handle: u64, id: u64, time_ns: u64, basis: u64, command: u32, anchor: u32, caret: u32, data: [u8]) -> bool {
     let .Some(s) = std.hot.try_box_take<State>(handle) else { return false }
     defer { std.hot.box_put<State>(handle, move s) }
-    s.surface.edit_with(mut s.model, id, time_ns, basis, command, anchor, caret, data, draw, on)
+    s.surface.edit_with(mut s.chat, id, time_ns, basis, command, anchor, caret, data, shell.draw, shell.on)
 }
 
 @export("web_patch")
@@ -224,7 +45,7 @@ pub fn web_patch(handle: u64, kind: u32, data: [u8]) -> bool {
     defer { std.hot.box_put<State>(handle, move s) }
     let buf = Vec<u8>.new()
     for b in data { buf.push(b) }
-    patch_model(mut s.model, kind, buf)
+    let _ = shell.patch_model(mut s.chat, kind, buf)
     s.surface.win.invalidate()
     true
 }
@@ -234,8 +55,8 @@ pub fn web_drain(handle: u64, mut out: [u8]) -> u64 {
     let .Some(s) = std.hot.try_box_take<State>(handle) else { return 0u64 }
     defer { std.hot.box_put<State>(handle, move s) }
     let cap = out.len()
-    let cmd = s.model.pending_cmd.clone()
-    s.model.pending_cmd = ""
+    let cmd = s.chat.pending_cmd.clone()
+    s.chat.pending_cmd = ""
     if cmd.len() == 0 { return 0u64 }
     let bytes = std.bytes.of_str(cmd)
     let n = if bytes.len() > cap { cap } else { bytes.len() }
@@ -247,8 +68,8 @@ pub fn web_drain(handle: u64, mut out: [u8]) -> u64 {
     n
 }
 
+// ── read surface plane exports (unchanged contract) ────────────────────
 
-// read surface plane exports
 @export("read_surface_quads")
 pub fn read_surface_quads(handle: u64, mut out: [ui.engine.QuadInst]) -> u32 { read_plane(handle, mut out) }
 @export("read_surface_tris")

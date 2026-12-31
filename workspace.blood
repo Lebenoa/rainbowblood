@@ -1,6 +1,6 @@
 Workspace {
     toolchain: "0.0.28"
-    members: ["rainbowblood", "cli", "serve", "web"]
+    members: ["rainbowblood", "cli", "serve", "web", "apps/shell", "apps/desktop"]
     grants: [
         Grant { source: .Blood, via: ["http", "schedule"], caps: [.Clock] }
         Grant { source: .Blood, via: ["http", "tls.io"], caps: [.Fs, .Net] }

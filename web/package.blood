@@ -4,6 +4,7 @@ Package {
     entry: "web.main"
     caps: []
     deps: [
+        Dep { name: "shell" },
         Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] },
         Dep { name: "ui.authority", source: .Blood },
         Dep { name: "ui.web", source: .Blood, allow_ffi: true },

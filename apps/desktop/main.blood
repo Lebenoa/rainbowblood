@@ -1,0 +1,202 @@
+namespace desktop
+
+/// Native desktop host for the shared rainbowblood chat shell (apps/shell).
+/// Drives the in-process engine through the same EngineCommand/Event channels
+/// the headless CLI and serve bridge use, and translates engine events into
+/// shell patches (kind + JSON body) so the shell stays transport-agnostic.
+fn json_bytes<T: std.Json>(b: T) -> Vec<u8> {
+    let out = Vec<u8>.new()
+    for c in std.bytes.of_str(std.json.encode(b)) {
+        out.push(c)
+    }
+    out
+}
+
+/// Clip a tool-result summary to a compact single line.
+fn clip_line(text: str, limit: u64) -> str {
+    if text.len() <= limit {
+        return text.clone()
+    }
+    let head = text[0u64..limit]
+    "${head}…"
+}
+
+/// Map an engine event to a shell patch (kind + JSON body). Returns nothing
+/// for events the shell does not render.
+fn event_patch(ev: rainbowblood.Event) -> Option<(u32, Vec<u8>)> {
+    match ev {
+        rainbowblood.Event.Text { delta } => .Some((shell.PATCH_TEXT, desktop.json_bytes(shell.DeltaBody { delta: delta.clone() })))
+        rainbowblood.Event.Reasoning { delta } => .Some((shell.PATCH_REASONING, desktop.json_bytes(shell.DeltaBody { delta: delta.clone() })))
+        rainbowblood.Event.ToolCallStarted { call_id, name } => .Some((shell.PATCH_TOOL_CALL, desktop.json_bytes(shell.ToolCallBody { id: call_id.clone(), name: name.clone(), arguments: "" })))
+        rainbowblood.Event.ToolResult { result } => {
+            let summary = if result.ok { desktop.clip_line(result.output, 80u64) } else { result.error.clone() }
+            .Some((shell.PATCH_TOOL_RESULT, desktop.json_bytes(shell.ToolResultBody { call_id: result.call_id.clone(), name: "", ok: result.ok, summary: summary })))
+        }
+        rainbowblood.Event.Status { text } => .Some((shell.PATCH_STATUS, desktop.json_bytes(shell.MessageBody { message: text.clone() })))
+        rainbowblood.Event.Error { message } => .Some((shell.PATCH_ERROR, desktop.json_bytes(shell.MessageBody { message: message.clone() })))
+        rainbowblood.Event.Done => .Some((shell.PATCH_DONE, []))
+        rainbowblood.Event.TurnStarted { model, provider } => .Some((shell.PATCH_TURN_STARTED, desktop.json_bytes(shell.TurnStartedBody { model: model.clone(), provider: provider.clone() })))
+        rainbowblood.Event.SessionChanged { path, title, resumed } => .Some((shell.PATCH_SESSION_CHANGED, desktop.json_bytes(shell.SessionChangedBody { path: path.clone(), title: title.clone(), resumed: resumed })))
+        rainbowblood.Event.PromptInjected { text } => .Some((shell.PATCH_USER, desktop.json_bytes(shell.DeltaBody { delta: text.clone() })))
+        rainbowblood.Event.PromptRejected { reason } => .Some((shell.PATCH_PROMPT_REJECTED, desktop.json_bytes(shell.MessageBody { message: reason.clone() })))
+        rainbowblood.Event.TurnCancelled => .Some((shell.PATCH_TURN_CANCELLED, []))
+        rainbowblood.Event.TranscriptReset { text } => .Some((shell.PATCH_TRANSCRIPT_RESET, desktop.json_bytes(shell.DeltaBody { delta: text.clone() })))
+        rainbowblood.Event.Notice { text } => .Some((shell.PATCH_STATUS, desktop.json_bytes(shell.MessageBody { message: text.clone() })))
+        _ => .None
+    }
+}
+
+/// One host tick: drain engine events into the shared model, then ship any
+/// pending command the shell left for us (PROMPT/CANCEL) to the engine.
+fn native_tick(mut s: shell.Chat, events: std.sync.Channel<rainbowblood.Event>, command_sink: std.sync.Sink<rainbowblood.EngineCommand>) {
+    loop {
+        match events.try_recv() {
+            .Ok(ev) => match desktop.event_patch(ev) {
+                .Some((kind, data)) => { let _ = shell.patch_model(mut s, kind, data) }
+                .None => ()
+            },
+            .Err(.Empty) => break
+            .Err(.Closed) => break
+        }
+    }
+    let cmd = s.pending_cmd.clone()
+    s.pending_cmd = ""
+    if cmd.starts_with("PROMPT\t") {
+        let text = cmd["PROMPT\t".len()..].clone()
+        let _ = command_sink.try_send(rainbowblood.EngineCommand.Prompt { text: text })
+    } else if cmd == "CANCEL" {
+        let _ = command_sink.try_send(rainbowblood.EngineCommand.Cancel)
+    } else if cmd.starts_with("RESUME\t") {
+        shell.append_row(mut s, shell.ROW_STATUS, "session resume is not wired in the desktop shell yet")
+    }
+}
+
+/// The config the engine should load: HARNESS_CONFIG_PATH, else the default
+/// global ~/.rainbowblood/config.json.
+fn desktop_config_path() -> str needs { std.sys.Env } {
+    match std.sys.Env.var("HARNESS_CONFIG_PATH") {
+        .Some(p) => p.clone()
+        .None => match std.sys.Env.var("HOME") {
+            .Some(h) => "${h}/.rainbowblood/config.json"
+            .None => "./config.json"
+        }
+    }
+}
+
+/// Boot the engine and run the window in-process, exactly like the serve
+/// bridge: same channels, same SessionStart handshake, ui.run driving the
+/// shared shell. The on closure wraps shell.on only where the host needs its
+/// own transport (channels) — everything else delegates to the shell.
+fn run_desktop(config_path: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks, http.Client, ui.WindowHost } {
+    let command_ch = std.sync.Channel.unbounded<rainbowblood.EngineCommand>()
+    let command_sink = command_ch.sink()
+    let events_ch = std.sync.Channel.unbounded<rainbowblood.Event>()
+    let event_sink = events_ch.sink()
+    let cancel_flag = std.sync.Atomic.new<u64>(0)
+    let env = std.sys.Env.snapshot()
+    scope {
+        let engine_task = fork {
+            let task_patch: std.sys.EnvPatch = try { std.sys.EnvPatch.new().set("HARNESS_CONFIG_PATH", config_path.clone())? } catch { std.Malformed { .. } => std.sys.EnvPatch.new() }
+            let _ = provide { std.sys.Env.Fixed(env.clone()) } {
+                let _ = provide { std.sys.Env.Overlay(task_patch) } {
+                    let report = rainbowblood.run_engine_session_loop(command_ch, event_sink, cancel_flag)
+                }
+            }
+            true
+        }
+        let _ = command_sink.try_send(rainbowblood.EngineCommand.SessionStart { config_path: config_path.clone(), prompt: "", model_override: .None, provider_override: .None, overrides: rainbowblood.LaunchOverrides.empty() })
+        let state = shell.Chat { session_path: config_path.clone() }
+        let code = ui.run("rainbowblood", 960.0, 640.0, move state, shell.draw, |mut s: shell.Chat, move msg: shell.Msg, move cmds: ui.Cmds<shell.Msg>| -> ui.Cmds<shell.Msg> {
+            match move msg {
+                shell.Msg.Quit => { cmds.quit(); return move cmds }
+                shell.Msg.Pump => desktop.native_tick(mut s, events_ch, command_sink)
+                shell.Msg.Field(change) => { let _ = s.composer.apply_change(change) }
+                shell.Msg.Send => { let _ = shell.submit(mut s) }
+                shell.Msg.Cancel => shell.cancel_request(mut s)
+                shell.Msg.Patch { kind, data } => { let _ = shell.patch_model(mut s, kind, data) }
+                shell.Msg.OutputSession { index } => shell.request_resume(mut s, index)
+            }
+            cmds.after(std.time.millis(16), shell.Msg.Pump)
+            move cmds
+        })
+        let _ = command_sink.try_send(rainbowblood.EngineCommand.Stop)
+        let _ = std.tasks.Task.join(engine_task)
+        std.sync.Channel.close(command_ch)
+        std.sync.Channel.close(events_ch)
+        std.sync.Sink.release(move command_sink)
+        std.sync.Sink.release(move event_sink)
+        std.sync.Channel.release(move command_ch)
+        std.sync.Channel.release(move events_ch)
+        code
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Env } {
+    let config_path = desktop.desktop_config_path()
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup } {
+        provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live } {
+            provide { tls.Unaudited } {
+                provide { http.Client.Reactor(http.ClientReactorConfig.default()) } {
+                    provide { ui.WindowHost } {
+                        desktop.run_desktop(config_path)
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "desktop shell renders its first frame headless" {
+    let t = shell.Chat {}
+    let h = ui.Window.headless(.Dark)
+    let w = ui.Scene.open<shell.Msg>(32, 960.0, 640.0)
+    w.prefer(.Instant)
+    let k = w.step_with(t, mut h, ui.OutlineText {}, shell.draw)
+    assert !(k is .Idle)
+    assert h.core.presented == 1u64
+}
+
+test "desktop submit queues the prompt and native_tick ships it to the engine" {
+    let command_ch = std.sync.Channel.unbounded<rainbowblood.EngineCommand>()
+    let command_sink = command_ch.sink()
+    let events_ch = std.sync.Channel.unbounded<rainbowblood.Event>()
+    let t = shell.Chat {}
+    let _ = t.composer.set("hello there")
+    let ok = shell.submit(mut t)
+    assert ok
+    assert t.pending_cmd == "PROMPT\thello there"
+    assert t.kept.len() == 1u64 && t.kept[0].kind == shell.ROW_USER && t.kept[0].text == "hello there"
+    desktop.native_tick(mut t, events_ch, command_sink)
+    let recv = command_ch.try_recv()
+    match recv {
+        .Ok(rainbowblood.EngineCommand.Prompt { text }) => assert text == "hello there"
+        .Ok(_) => assert false
+        .Err(_) => assert false
+    }
+    assert t.pending_cmd == ""
+    std.sync.Channel.close(command_ch)
+    std.sync.Channel.close(events_ch)
+    std.sync.Sink.release(move command_sink)
+    std.sync.Channel.release(move command_ch)
+    std.sync.Channel.release(move events_ch)
+}
+
+test "desktop pump drains engine events into the shared model" {
+    let command_ch = std.sync.Channel.unbounded<rainbowblood.EngineCommand>()
+    let command_sink = command_ch.sink()
+    let events_ch = std.sync.Channel.unbounded<rainbowblood.Event>()
+    let event_sink = events_ch.sink()
+    let _ = event_sink.try_send(rainbowblood.Event.SessionChanged { path: "/tmp/w", title: "World", resumed: false })
+    let _ = event_sink.try_send(rainbowblood.Event.Text { delta: "Hello " })
+    let _ = event_sink.try_send(rainbowblood.Event.Text { delta: "world" })
+    let t = shell.Chat {}
+    desktop.native_tick(mut t, events_ch, command_sink)
+    assert t.session_title == "World"
+    assert t.kept.len() == 1u64 && t.kept[0].kind == shell.ROW_ASSISTANT && t.kept[0].text == "Hello world"
+    std.sync.Channel.close(command_ch)
+    std.sync.Channel.close(events_ch)
+    std.sync.Sink.release(move command_sink)
+    std.sync.Sink.release(move event_sink)
+    std.sync.Channel.release(move command_ch)
+    std.sync.Channel.release(move events_ch)
+}

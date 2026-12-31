@@ -1,0 +1,23 @@
+/// `desktop`: native desktop GUI for the rainbowblood agent, on Blood's `ui`
+/// toolkit (native windows on macOS/Linux/Windows). The same shell targets the
+/// web/wasm later through the `ui.web` host — mirroring upstream bleed's one
+/// Blood codebase, native + wasm split.
+Package {
+    name: "desktop"
+    version: "0.2.0"
+    entry: "desktop.main"
+    windows: Windows {
+        product: "rainbowblood"
+        description: "rainbowblood agent"
+    }
+    deps: [
+        Dep { name: "shell" }
+        Dep { name: "rainbowblood", caps: [.Clock, .Db, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
+        Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
+        Dep { name: "ui.tokens", source: .Blood }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "tls", source: .Blood, caps: [.Fs] }
+    ]
+    caps: [.Clock, .Db, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+    test_caps: [.Fs, .Env, .Clock, .Net, .Stdio, .Scheduler, .Random]
+}

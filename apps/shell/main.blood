@@ -1,0 +1,333 @@
+namespace shell
+
+/// The rainbowblood agent chat shell: one view model + one describe function
+/// shared by every host. The native desktop host (apps/desktop) drives the
+/// in-process engine through ui.run; the web host (web/) exposes the same
+/// shell through the ui.web surface (open/step/edit + patch in, command out).
+/// The shell only knows rows, a composer, and a `pending_cmd` string — hosts
+/// translate engine events to patch kinds and pending commands to transport.
+/// Transcript row kinds. 0..3 keep the serve/web role semantics; the rest
+/// extend the shell for richer desktop-style rows.
+pub const ROW_USER: u8 = 0
+pub const ROW_ASSISTANT: u8 = 1
+pub const ROW_REASONING: u8 = 2
+pub const ROW_TOOL: u8 = 3
+pub const ROW_TOOL_RESULT: u8 = 4
+pub const ROW_STATUS: u8 = 5
+pub const ROW_ERROR: u8 = 6
+pub const ROW_TURN: u8 = 7
+
+/// Patch kinds. 1..10 are the wire kinds the web bridge sends (SSE names);
+/// 11..15 are desktop-host extensions. patch_model understands them all,
+/// so both targets share one event-to-model function.
+pub const PATCH_TEXT: u32 = 1
+pub const PATCH_DONE: u32 = 2
+pub const PATCH_SESSIONS: u32 = 3
+pub const PATCH_STATE: u32 = 4
+pub const PATCH_ERROR: u32 = 5
+pub const PATCH_REASONING: u32 = 6
+pub const PATCH_TOOL_CALL: u32 = 7
+pub const PATCH_TURN_STARTED: u32 = 8
+pub const PATCH_STATUS: u32 = 9
+pub const PATCH_SESSION_CHANGED: u32 = 10
+pub const PATCH_USER: u32 = 11
+pub const PATCH_TOOL_RESULT: u32 = 12
+pub const PATCH_PROMPT_REJECTED: u32 = 13
+pub const PATCH_TURN_CANCELLED: u32 = 14
+pub const PATCH_TRANSCRIPT_RESET: u32 = 15
+
+@derive(std.Json)
+pub struct DeltaBody { pub delta: str = "" }
+
+@derive(std.Json)
+pub struct MessageBody { pub message: str = "" }
+
+@derive(std.Json)
+pub struct StateBody { pub path: str = "", pub title: str = "", pub running: bool = false, pub turns: u64 = 0, pub last_error: str = "" }
+
+@derive(std.Json)
+pub struct SessionRowBody { pub id: str = "", pub title: str = "", pub timestamp: str = "", pub cwd: str = "" }
+
+@derive(std.Json)
+pub struct ToolCallBody { pub id: str = "", pub name: str = "", pub arguments: str = "" }
+
+@derive(std.Json)
+pub struct SessionChangedBody { pub path: str = "", pub title: str = "", pub resumed: bool = false }
+
+@derive(std.Json)
+pub struct ToolResultBody { pub call_id: str = "", pub name: str = "", pub ok: bool = false, pub summary: str = "" }
+
+@derive(std.Json)
+pub struct TurnStartedBody { pub model: str = "", pub provider: str = "" }
+
+pub struct Row { pub kind: u8 = 0, pub text: str = "" }
+
+pub struct SessionInfo { pub id: str = "", pub title: str = "" }
+
+pub struct Chat {
+    pub composer: ui.TextField = ui.TextField {}
+    pub busy: bool = false
+    pub session_title: str = ""
+    pub session_path: str = ""
+    pub kept: Vec<shell.Row> = []
+    pub running: bool = false
+    pub turns: u64 = 0
+    pub last_error: str = ""
+    pub sessions: Vec<shell.SessionInfo> = []
+    pub pending_cmd: str = ""
+}
+
+/// One message enum shared by every host: hosts simply never send the
+/// variants they do not use (Quit/Pump are native-only, Patch is web-only).
+pub enum Msg {
+    Field(ui.FieldChange)
+    Send
+    Cancel
+    OutputSession { index: u64 }
+    Pump
+    Quit
+    Patch { kind: u32, data: Vec<u8> }
+}
+
+/// Keep the transcript bounded: drop the oldest rows past 4000.
+pub fn append_row(mut s: shell.Chat, kind: u8, text: str) {
+    s.kept.push(shell.Row { kind: kind, text: text.clone() })
+    let n = s.kept.len()
+    if n > 4000u64 {
+        let drop = n - 3500u64
+        let rest: Vec<shell.Row> = []
+        for i in drop..n {
+            rest.push(s.kept[i].clone())
+        }
+        s.kept = rest
+    }
+}
+
+/// Stream a delta onto the last row when its kind matches, else append.
+pub fn append_active(mut s: shell.Chat, kind: u8, delta: str) {
+    let n = s.kept.len()
+    if n > 0u64 && s.kept[n - 1u64].kind == kind {
+        let prev = s.kept[n - 1u64].text.clone()
+        s.kept[n - 1u64].text = "${prev}${delta}"
+        return
+    }
+    shell.append_row(mut s, kind, delta)
+}
+
+fn decode_ok<T: std.Json>(text: str) -> Option<T> {
+    try { .Some(std.json.decode<T>(text)?) } catch { std.json.Bad { .. } => .None }
+}
+
+/// One model-update function for both targets. Returns false when the patch
+/// was malformed.
+pub fn patch_model(mut s: shell.Chat, kind: u32, data: Vec<u8>) -> bool {
+    let text = std.text.from_utf8_slice(data) ?? ""
+    if kind == PATCH_TEXT {
+        let .Some(b) = decode_ok<shell.DeltaBody>(text) else { return false }
+        shell.append_active(mut s, ROW_ASSISTANT, b.delta)
+    } else if kind == PATCH_DONE {
+        s.busy = false
+    } else if kind == PATCH_SESSIONS {
+        let .Some(rows) = decode_ok<Vec<shell.SessionRowBody>>(text) else { return false }
+        s.sessions.clear()
+        for row in rows {
+            s.sessions.push(shell.SessionInfo { id: row.id.clone(), title: row.title.clone() })
+        }
+    } else if kind == PATCH_STATE {
+        let .Some(st) = decode_ok<shell.StateBody>(text) else { return false }
+        s.session_path = st.path
+        s.session_title = st.title
+        s.running = st.running
+        s.turns = st.turns
+        s.last_error = st.last_error
+        s.busy = st.running
+    } else if kind == PATCH_ERROR {
+        let .Some(b) = decode_ok<shell.MessageBody>(text) else { return false }
+        s.busy = false
+        shell.append_row(mut s, ROW_ERROR, b.message)
+    } else if kind == PATCH_REASONING {
+        let .Some(b) = decode_ok<shell.DeltaBody>(text) else { return false }
+        shell.append_active(mut s, ROW_REASONING, b.delta)
+    } else if kind == PATCH_TOOL_CALL {
+        let .Some(b) = decode_ok<shell.ToolCallBody>(text) else { return false }
+        shell.append_row(mut s, ROW_TOOL, "⚙ ${b.name} ${b.arguments}")
+    } else if kind == PATCH_TURN_STARTED {
+        let .Some(b) = decode_ok<shell.TurnStartedBody>(text) else { return false }
+        s.running = true
+        s.busy = true
+        shell.append_row(mut s, ROW_TURN, "→ ${b.model} · ${b.provider}")
+    } else if kind == PATCH_STATUS {
+        let .Some(b) = decode_ok<shell.MessageBody>(text) else { return false }
+        shell.append_row(mut s, ROW_STATUS, b.message)
+    } else if kind == PATCH_SESSION_CHANGED {
+        let .Some(b) = decode_ok<shell.SessionChangedBody>(text) else { return false }
+        s.session_path = b.path
+        s.session_title = b.title
+    } else if kind == PATCH_USER {
+        let .Some(b) = decode_ok<shell.DeltaBody>(text) else { return false }
+        shell.append_row(mut s, ROW_USER, b.delta)
+        s.busy = true
+    } else if kind == PATCH_TOOL_RESULT {
+        let .Some(b) = decode_ok<shell.ToolResultBody>(text) else { return false }
+        let mark = if b.ok { "✓" } else { "✗" }
+        shell.append_row(mut s, ROW_TOOL_RESULT, "${mark} ${b.name}: ${b.summary}")
+    } else if kind == PATCH_PROMPT_REJECTED {
+        let .Some(b) = decode_ok<shell.MessageBody>(text) else { return false }
+        s.busy = false
+        shell.append_row(mut s, ROW_ERROR, "rejected: ${b.message}")
+    } else if kind == PATCH_TURN_CANCELLED {
+        s.busy = false
+        shell.append_row(mut s, ROW_STATUS, "turn cancelled")
+    } else if kind == PATCH_TRANSCRIPT_RESET {
+        let .Some(b) = decode_ok<shell.DeltaBody>(text) else { return false }
+        s.kept = []
+        if !b.delta.is_empty() {
+            shell.append_row(mut s, ROW_ASSISTANT, b.delta)
+        }
+    }
+    true
+}
+
+/// Submit the composer: echoes a user row, marks busy, and leaves the prompt
+/// in `pending_cmd` for the host to ship over its own transport.
+pub fn submit(mut s: shell.Chat) -> bool {
+    let text = s.composer.value.clone()
+    if text.is_empty() { return false }
+    shell.append_row(mut s, ROW_USER, text)
+    s.busy = true
+    s.pending_cmd = "PROMPT\t${text}"
+    s.composer.set("")
+    true
+}
+
+/// Ask to stop the running turn (the command rides pending_cmd).
+pub fn cancel_request(mut s: shell.Chat) {
+    if s.busy {
+        s.pending_cmd = "CANCEL"
+        shell.append_row(mut s, ROW_STATUS, "stop requested")
+    }
+}
+
+/// Ask to resume a listed session (web only; desktop ignores it in the host).
+pub fn request_resume(mut s: shell.Chat, index: u64) {
+    if index < s.sessions.len() {
+        let id = s.sessions[index].id.clone()
+        s.pending_cmd = "RESUME\t${id}"
+    }
+}
+
+/// Shared describe function: header, optional session list, scrollable
+/// transcript, composer row.
+pub fn draw(s: shell.Chat, mut v: ui.View<shell.Msg>) {
+    let t = ui.Theme.dark()
+    let root = v.style(ui.Style { bg: .Some(t.bg), pad: ui.Insets.all(16.0) })
+    v.col("root", ui.Box { h: .Fill, gap: 8.0, style: root }) { mut v =>
+        v.key(ui.KeyIn.Enter, ui.Mods {}, shell.Msg.Send)
+        let title_st = v.style(ui.Style { color: .Some(t.accent) })
+        v.row("head", ui.Box { gap: 12.0 }) { mut v =>
+            v.text("title", "rainbowblood agent", title_st)
+            v.text("busy", if s.busy { "● working…" } else { "● ready" }, ui.StyleId.none())
+            if !s.session_title.is_empty() {
+                v.text("sess", "· ${s.session_title}", ui.StyleId.none())
+            }
+            v.text("turns", "· turns ${s.turns}", ui.StyleId.none())
+        }
+        if !s.last_error.is_empty() {
+            v.text("err", "[err] ${s.last_error}", ui.StyleId.none())
+        }
+        if s.sessions.len() > 0u64 {
+            v.row("sessions", ui.Box { gap: 6.0 }) { mut v =>
+                let i = 0u64
+                while i < s.sessions.len() {
+                    let row = s.sessions[i].clone()
+                    v.button("session_${i}", row.title, shell.Msg.OutputSession { index: i })
+                    i += 1u64
+                }
+            }
+        }
+        v.scroll("transcript", ui.Box { w: .Fill, h: .Fill, gap: 4.0 }) { mut v =>
+            if s.kept.len() == 0u64 {
+                v.text("empty", "Cold start. Ask the agent something below — e.g. \"explain this repo\".", ui.StyleId.none())
+            }
+            let i = 0u64
+            while i < s.kept.len() {
+                shell.draw_row(mut v, i, s.kept[i].clone())
+                i += 1u64
+            }
+        }
+        v.row("composer", ui.Box { gap: 8.0 }) { mut v =>
+            v.text_field("prompt", "Message the agent…", s.composer, ui.FieldSpec {}, |move c| shell.Msg.Field(move c))
+            v.button("send", "Send", shell.Msg.Send)
+            if s.busy {
+                v.button("stop", "Stop", shell.Msg.Cancel)
+            }
+        }
+    }
+}
+
+fn draw_row(mut v: ui.View<shell.Msg>, i: u64, row: shell.Row) {
+    let t = ui.Theme.dark()
+    let style = match row.kind {
+        ROW_USER | ROW_ERROR => v.style(ui.Style { color: .Some(t.accent) })
+        ROW_TOOL | ROW_TOOL_RESULT | ROW_STATUS | ROW_REASONING => v.style(ui.Style { color: .Some(t.muted) })
+        _ => ui.StyleId.none()
+    }
+    v.text("r${i}", row.text, style)
+}
+
+/// Shared update function usable by both hosts directly (web) or inside a
+/// host wrapper (desktop). Hosts translate pending_cmd onto their transport.
+pub fn on(mut s: shell.Chat, move change: shell.Msg, move cmds: ui.Cmds<shell.Msg>) -> ui.Cmds<shell.Msg> {
+    match move change {
+        shell.Msg.Quit => { cmds.quit(); return move cmds }
+        shell.Msg.Field(change) => { let _ = s.composer.apply_change(change) }
+        shell.Msg.Send => { let _ = shell.submit(mut s) }
+        shell.Msg.Cancel => shell.cancel_request(mut s)
+        shell.Msg.OutputSession { index } => shell.request_resume(mut s, index)
+        shell.Msg.Patch { kind, data } => { let _ = shell.patch_model(mut s, kind, data) }
+        shell.Msg.Pump => ()
+    }
+    cmds.after(std.time.millis(16), shell.Msg.Pump)
+    move cmds
+}
+
+priv fn u8s(s: str) -> Vec<u8> {
+    let buf = Vec<u8>.new()
+    for b in std.bytes.of_str(s) { buf.push(b) }
+    buf
+}
+
+test "shell chat renders its first frame headless" {
+    let t = shell.Chat {}
+    let h = ui.Window.headless(.Dark)
+    let w = ui.Scene.open<shell.Msg>(32, 960.0, 640.0)
+    w.prefer(.Instant)
+    let k = w.step_with(t, mut h, ui.OutlineText {}, shell.draw)
+    assert !(k is .Idle)
+    assert h.core.presented == 1u64
+}
+
+test "shell submit echoes a user row and leaves the prompt in pending_cmd" {
+    let t = shell.Chat {}
+    let _ = t.composer.set("hello there")
+    let ok = shell.submit(mut t)
+    assert ok
+    assert t.pending_cmd == "PROMPT\thello there"
+    assert t.busy
+    assert t.kept.len() == 1u64 && t.kept[0].kind == ROW_USER && t.kept[0].text == "hello there"
+    assert t.composer.value.is_empty()
+}
+
+test "shell patch_model folds every patch kind into rows and state" {
+    let t = shell.Chat {}
+    let _ = shell.patch_model(mut t, PATCH_SESSION_CHANGED, u8s(std.json.encode(shell.SessionChangedBody { path: "/tmp/w", title: "World", resumed: false })))
+    assert t.session_title == "World"
+    let _ = shell.patch_model(mut t, PATCH_TEXT, u8s(std.json.encode(shell.DeltaBody { delta: "Hello " })))
+    let _ = shell.patch_model(mut t, PATCH_TEXT, u8s(std.json.encode(shell.DeltaBody { delta: "world" })))
+    assert t.kept.len() == 1u64 && t.kept[0].kind == ROW_ASSISTANT && t.kept[0].text == "Hello world"
+    let _ = shell.patch_model(mut t, PATCH_TOOL_CALL, u8s(std.json.encode(shell.ToolCallBody { id: "t1", name: "read", arguments: "a" })))
+    let _ = shell.patch_model(mut t, PATCH_TOOL_RESULT, u8s(std.json.encode(shell.ToolResultBody { call_id: "t1", name: "read", ok: true, summary: "4 lines" })))
+    assert t.kept.len() == 3u64 && t.kept[2].kind == ROW_TOOL_RESULT
+    let _ = shell.patch_model(mut t, PATCH_ERROR, u8s(std.json.encode(shell.MessageBody { message: "boom" })))
+    assert !t.busy && t.kept[3].kind == ROW_ERROR
+}
