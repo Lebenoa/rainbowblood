@@ -926,19 +926,28 @@ priv fn queue_pop_front(move q: Vec<str>) -> (Option<str>, Vec<str>) {
     (.Some(front), rest)
 }
 
-/// Send a user prompt immediately, or hold it in the editable queued list
-/// when a turn is already running (OMP parity: queued messages are visible
-/// and restorable with the dequeue key). The first prompt of an idle
-/// composer starts the producer; further prompts wait for the running turn
-/// to finish. Returns true when the prompt was accepted (sent or queued).
+/// Send a user prompt immediately, or when a turn is already running send it
+/// into the producer channel too so the turn's mid-turn drain wires it into
+/// the live conversation before the next provider request. The text is also
+/// held in the editable queued list (OMP parity: queued messages are visible
+/// and restorable with the dequeue key). The first prompt of an idle composer
+/// starts the producer. Returns true when the prompt was accepted (queued).
 priv fn submit_user_prompt(mut state: ComposerState, prompt_sink: std.sync.Sink<TuiInput>, text: str) -> bool needs { std.sys.Fs } {
     if state.busy {
-        state.queued_texts.push(text.clone())
-        state.queued_prompts += 1u64
-        state.last_prompt = text.clone()
-        record_prompt_history(mut state, text.clone())
-        state.status_note = "queued ${state.queued_texts.len()}: ${rainbowblood.clip_one_line(text.clone(), 90u64)}"
-        return true
+        return match prompt_sink.try_send(TuiInput.Prompt { text: text.clone() }) {
+            .Ok(()) => {
+                state.queued_texts.push(text.clone())
+                state.queued_prompts += 1u64
+                state.last_prompt = text.clone()
+                record_prompt_history(mut state, text.clone())
+                state.status_note = "queued ${state.queued_texts.len()}: ${rainbowblood.clip_one_line(text.clone(), 90u64)}"
+                true
+            },
+            .Err(_) => {
+                push_ui_status(mut state, "prompt queue is full; try again")
+                false
+            },
+        }
     }
     match prompt_sink.try_send(TuiInput.Prompt { text: text.clone() }) {
         .Ok(()) => {
@@ -4992,6 +5001,10 @@ priv fn composer_update(
     }
     if msg is .PromptInjected { text } {
         if state.queued_prompts > 0u64 { state.queued_prompts -= 1u64 }
+        if state.queued_texts.len() > 0u64 {
+            let (_, rest) = queue_pop_front(state.queued_texts.clone())
+            state.queued_texts = rest
+        }
         state.injected_prompts += 1u64
         state.busy = true
         state.status_note = "injected · waiting for model"
@@ -5003,6 +5016,10 @@ priv fn composer_update(
     }
     if msg is .PromptRejected { reason } {
         if state.queued_prompts > 0u64 { state.queued_prompts -= 1u64 }
+        if state.queued_texts.len() > 0u64 {
+            let (_, rest) = queue_pop_front(state.queued_texts.clone())
+            state.queued_texts = rest
+        }
         push_ui_status(mut state, "instruction not injected: ${reason}")
         return .Redraw
     }
@@ -7216,16 +7233,6 @@ pub fn run_agent_tui(
                 _ => false,
             }
             let action = composer_update(mut s, move msg, quit_requested)
-            // A finished turn promotes the front queued prompt into the
-            // producer channel: one user turn runs at a time while held
-            // prompts stay visible and editable (OMP queue parity).
-            if done && s.queued_texts.len() > 0u64 {
-                let (next, rest) = queue_pop_front(s.queued_texts.clone())
-                s.queued_texts = rest
-                if next is .Some(text) {
-                    let _ = prompt_sink_ui.try_send(TuiInput.Prompt { text })
-                }
-            }
             if refresh_todos { refresh_todo_status(mut s) }
             // Subagent records change on task tool calls too; reload cheaply
             // alongside the todo refresh cadence and on session changes.
@@ -10862,14 +10869,20 @@ test "submits while busy are held in the editable queue and dequeue restores the
         assert state.queued_texts.len() == 1u64
         assert state.queued_texts[0] == "se"
         assert state.queued_prompts == 2u64
-        // The channel still only has the first prompt.
+        // The busy submit is also sent: the running turn's mid-turn drain
+        // wires it into the live conversation before the next request.
         let extra: Option<str> = match prompt_ch.try_recv() {
             .Ok(TuiInput.Prompt { text }) => .Some(text),
             .Ok(_) => .None,
             .Err(_) => .None,
         }
-        assert extra is .None
-        // Alt+Up restores the held prompt to the composer for editing.
+        let .Some(two) = extra else {
+            assert false
+            return
+        }
+        assert two == "se"
+        // Alt+Up restores the held prompt to the composer for editing (the
+        // already-sent copy is still injected; the composer copy is for reuse).
         let alt_up = terminal.Event.Key { code: terminal.KEY_UP, mods: terminal.MOD_ALT, kind: terminal.KEY_PRESS, key: terminal.KEY_UP, us_key: Option<u32>.None }
         let _ = composer_on_key(mut state, alt_up, sink)
         assert state.composer.text() == "se"

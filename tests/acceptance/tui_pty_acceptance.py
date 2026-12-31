@@ -1773,6 +1773,13 @@ def main() -> int:
         # Whole-line redraws leave one "Thinking... X" fragment per spinner
         # tick; also accept char-level in-place updates (the tiny deltas above).
         glyphs |= set(re.findall(r"Thinking\.\.\.[^\n]{0,4}?([—/|\\])", s.text()))
+        # The encoder rewrites only the indicator's glyph cell (cursor-addressed
+        # writes), so both captures above miss most ticks; collect glyph chars
+        # from the whole region between the indicator and the settled answer.
+        i = s.text().find("Thinking...")
+        j = s.text().find("reasoning demo complete")
+        if i >= 0 and j > i:
+            glyphs |= set(ch for ch in s.text()[i:j] if ch in "—/|\\")
         ok_ind = "Thinking..." in s.text()
         ok_hidden = not any(marker in s.text() for marker in ("ZEBRA", "QUANTUM", "WAFFLE"))
         checks.append(
