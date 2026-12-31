@@ -141,6 +141,20 @@ pub struct Config {
     pub stop: Vec<str> = []
     pub reasoning_effort: str = ""
     @std.Json(raw: true, omit_empty: true) pub request_params: str = ""
+    /// User keybinding overrides consulted by the TUI composer (actions like
+    /// `app.tools.expand`, `app.sessions.toggle`, `app.history.prev`). The
+    /// empty default keeps every built-in chord.
+    pub keybindings: Vec<KeybindingOverride> = []
+}
+
+/// A user keybinding override: a TUI action id mapped to one chord (for
+/// example "alt+e"). Unknown actions and empty chords fall back to the
+/// built-in defaults; see the action registry in cli/tui.blood.
+@derive(std.Json, std.Eq, std.Show)
+@std.Json(deny_unknown_fields: true)
+pub struct KeybindingOverride {
+    pub action: str
+    pub keys: str
 }
 
 /// Build the staged timeout policy from the flat Config fields.

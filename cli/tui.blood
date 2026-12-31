@@ -522,6 +522,7 @@ priv struct ComposerState {
     pub busy: bool,
     pub switching_session: bool,
     pub queued_prompts: u64,
+    pub queued_texts: Vec<str>,
     pub injected_prompts: u64,
     pub metrics: TuiMetrics,
     /// Cumulative per-model provider usage for the current session, shown by
@@ -608,6 +609,14 @@ priv struct ComposerState {
     /// Toggleable left session list (Ctrl+B, /sidebar). When open it shows the
     /// same saved-session listing as `/sessions` and Enter/click resumes one.
     pub sidebar: SidebarState,
+    /// Finished tool results keyed by their transcript entry id, holding
+    /// both the compact and the full-output encodings so Ctrl+O can swap a
+    /// card to its full output and back in place. `tool_result_order` records
+    /// arrival order for "expand the latest tool" when no card is expanded;
+    /// `tool_expand` remembers which entry is currently shown full.
+    pub tool_results: Map<u64, ToolResultRec>,
+    pub tool_result_order: Vec<u64>,
+    pub tool_expand: Option<u64>,
 }
 
 /// One row of the left session sidebar: a saved-session journal turned into a
@@ -651,6 +660,14 @@ priv struct PendingToolView {
     pub rendered: str = "",
 }
 
+/// The two encodings captured when a tool result landed, so Ctrl+O flips a
+/// compact card to its full output and back without losing the original text.
+priv struct ToolResultRec {
+    pub name: str,
+    pub compact: str,
+    pub full: str,
+}
+
 priv fn ComposerState.new() -> ComposerState {
     ComposerState {
         frame: RenderFrame.new(),
@@ -658,6 +675,7 @@ priv fn ComposerState.new() -> ComposerState {
         busy: false,
         switching_session: false,
         queued_prompts: 0u64,
+        queued_texts: [],
         injected_prompts: 0u64,
         metrics: TuiMetrics.new("", "", 0u64),
         usage_ledger: rainbowblood.UsageLedger.new(),
@@ -696,6 +714,9 @@ priv fn ComposerState.new() -> ComposerState {
         plan_mode: false,
         goal: .None,
         pending_tools: [],
+        tool_results: Map.new(),
+        tool_result_order: [],
+        tool_expand: .None,
         todo_status: "",
         hud_todos: [],
         hud_subagents: [],
@@ -704,6 +725,244 @@ priv fn ComposerState.new() -> ComposerState {
     }
 }
 
+/// Sidecar draft file beside each session journal (`<journal>.draft`): the
+/// composer text is mirror-saved on every edit so an interrupted session
+/// (crash, terminal close, accidental quit) can be resumed with the draft
+/// intact. Cleared (an empty file) when a draft is consumed or discarded.
+priv fn session_draft_path(session_path: str) -> str {
+    "${session_path}.draft"
+}
+
+priv fn rainbowblood_session_draft_write(path: str, text: str) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    rainbowblood.rainbowblood_ensure_parent_dir(path.clone())?
+    std.sys.Fs.write_atomic(path.clone(), text)?
+}
+
+/// Best-effort mirror of the composer text; keystrokes must never block on
+/// disk, so write failures are swallowed.
+priv fn save_session_draft(mut state: ComposerState) needs { std.sys.Fs } {
+    if state.session_path.is_empty() {
+        return
+    }
+    let path = session_draft_path(state.session_path.clone())
+    let _: Option<()> = try {
+        rainbowblood_session_draft_write(path, state.composer.text())?
+        .Some(())
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+}
+
+/// Read a session's saved draft; returns "" when there is none (missing or
+/// empty draft file).
+priv fn load_session_draft(path: str) -> str needs { std.sys.Fs } {
+    let read: Option<str> = try {
+        let text = std.sys.Fs.read_text(path.clone())?
+        if text.is_empty() {
+            .None
+        } else {
+            .Some(text)
+        }
+    } catch {
+        std.sys.IoError { .. } => .None,
+        std.Malformed { .. } => .None,
+    }
+    match read {
+        .Some(text) => text,
+        .None => "",
+    }
+}
+
+/// Built-in default chord for a TUI action id, or "" for unknown actions.
+priv fn keybinding_default_keys(action: str) -> str {
+    if action == "app.sessions.toggle" { return "ctrl+b" }
+    if action == "app.tools.expand" { return "ctrl+o" }
+    if action == "app.history.prev" { return "ctrl+p" }
+    if action == "app.history.next" { return "ctrl+n" }
+    if action == "app.history.search" { return "ctrl+r" }
+    if action == "app.transcript.top" { return "ctrl+home" }
+    if action == "app.transcript.bottom" { return "ctrl+end" }
+    if action == "app.message.dequeue" { return "alt+up" }
+    return ""
+}
+
+/// The chord a TUI action resolves to: the user config override when one is
+/// set for the action, otherwise the built-in default.
+priv fn keybinding_effective_keys(state: ComposerState, action: str) -> str {
+    for override in state.config.keybindings {
+        if override.action == action {
+            return override.keys.clone()
+        }
+    }
+    keybinding_default_keys(action)
+}
+
+/// Decode a chord id ("ctrl+o", "alt+shift+d", "escape") into a (key code,
+/// mod mask) pair. Unknown keys decode to code 0, which never matches.
+priv fn chord_decode(chord: str) -> (u32, u8) {
+    let parts: Vec<str> = chord.split("+")
+    let mods: u8 = 0
+    let named: str = ""
+    for part in parts {
+        if part == "ctrl" {
+            mods = mods | terminal.MOD_CTRL
+        } else if part == "alt" {
+            mods = mods | terminal.MOD_ALT
+        } else if part == "shift" {
+            mods = mods | terminal.MOD_SHIFT
+        } else {
+            named = part.clone()
+        }
+    }
+    let code: u32 = if named == "escape" || named == "esc" {
+        terminal.KEY_ESCAPE
+    } else if named == "enter" || named == "return" {
+        terminal.KEY_ENTER
+    } else if named == "tab" {
+        terminal.KEY_TAB
+    } else if named == "space" {
+        ' '
+    } else if named == "backspace" {
+        terminal.KEY_BACKSPACE
+    } else if named == "delete" {
+        terminal.KEY_DELETE
+    } else if named == "home" {
+        terminal.KEY_HOME
+    } else if named == "end" {
+        terminal.KEY_END
+    } else if named == "up" {
+        terminal.KEY_UP
+    } else if named == "down" {
+        terminal.KEY_DOWN
+    } else if named == "left" {
+        terminal.KEY_LEFT
+    } else if named == "right" {
+        terminal.KEY_RIGHT
+    } else if named == "pageup" {
+        terminal.KEY_PAGE_UP
+    } else if named == "pagedown" {
+        terminal.KEY_PAGE_DOWN
+    } else if named.len() == 1u64 {
+        let single: u32 = 0
+        for c: u32 in named.chars() {
+            single = c
+        }
+        single
+    } else {
+        0
+    }
+    (code, mods)
+}
+
+/// Whether an incoming key event matches the chord bound to an action.
+priv fn keybinding_match(state: ComposerState, action: str, key: tui.KeyEvent) -> bool {
+    let keys = keybinding_effective_keys(state, action)
+    if keys.is_empty() { return false }
+    let (code, mods) = chord_decode(keys)
+    code != 0u32 && key.kind == terminal.KEY_PRESS && key.mods == mods && key.code == code
+}
+
+/// Human-readable hint label for a chord ("ctrl+o" → "Ctrl+O").
+priv fn keybinding_label(chord: str) -> str {
+    if chord.is_empty() { return "" }
+    let parts: Vec<str> = chord.split("+")
+    let keys: Vec<str> = []
+    let named: str = ""
+    for part in parts {
+        if part == "ctrl" {
+            keys.push("Ctrl")
+        } else if part == "alt" {
+            keys.push("Alt")
+        } else if part == "shift" {
+            keys.push("Shift")
+        } else {
+            named = part.clone()
+        }
+    }
+    let label: str = if named == "escape" || named == "esc" {
+        "Esc"
+    } else if named == "enter" || named == "return" {
+        "Enter"
+    } else if named == "tab" {
+        "Tab"
+    } else if named == "space" {
+        "Space"
+    } else if named == "backspace" {
+        "Bksp"
+    } else if named == "delete" {
+        "Del"
+    } else if named == "home" {
+        "Home"
+    } else if named == "end" {
+        "End"
+    } else if named == "up" {
+        "Up"
+    } else if named == "down" {
+        "Down"
+    } else if named == "left" {
+        "Left"
+    } else if named == "right" {
+        "Right"
+    } else if named == "pageup" {
+        "PgUp"
+    } else if named == "pagedown" {
+        "PgDn"
+    } else {
+        std.text.upper(named)
+    }
+    keys.push(label)
+    std.text.join(keys, "+")
+}
+
+/// Pop the FRONT (oldest) of a queued-prompt FIFO, returning it and the
+/// remaining queue. Vec has no index removal, so the tail is rebuilt.
+priv fn queue_pop_front(move q: Vec<str>) -> (Option<str>, Vec<str>) {
+    if q.len() == 0u64 { return (.None, q) }
+    let front = q[0].clone()
+    let rest: Vec<str> = []
+    for i in 1u64..q.len() {
+        rest.push(q[i].clone())
+    }
+    (.Some(front), rest)
+}
+
+/// Send a user prompt immediately, or hold it in the editable queued list
+/// when a turn is already running (OMP parity: queued messages are visible
+/// and restorable with the dequeue key). The first prompt of an idle
+/// composer starts the producer; further prompts wait for the running turn
+/// to finish. Returns true when the prompt was accepted (sent or queued).
+priv fn submit_user_prompt(mut state: ComposerState, prompt_sink: std.sync.Sink<TuiInput>, text: str) -> bool needs { std.sys.Fs } {
+    if state.busy {
+        state.queued_texts.push(text.clone())
+        state.queued_prompts += 1u64
+        state.last_prompt = text.clone()
+        record_prompt_history(mut state, text.clone())
+        state.status_note = "queued ${state.queued_texts.len()}: ${rainbowblood.clip_one_line(text.clone(), 90u64)}"
+        return true
+    }
+    match prompt_sink.try_send(TuiInput.Prompt { text: text.clone() }) {
+        .Ok(()) => {
+            record_prompt_history(mut state, text.clone())
+            state.last_prompt = text.clone()
+            state.busy = true
+            state.turn_errored = false
+            state.frame.done = false
+            state.selection.clear()
+            state.dragging = false
+            state.scroll_from_bottom = 0u64
+            state.status_note = ""
+            state.metrics.note_user_input(text.len())
+            finalize_turn_output(mut state)
+            state.queued_prompts += 1u64
+            state.status_note = "queued: ${rainbowblood.clip_one_line(text.clone(), 90u64)}"
+            true
+        },
+        .Err(_) => {
+            push_ui_status(mut state, "prompt queue is full; try again")
+            false
+        },
+    }
+}
 /// Maximum slash-popup rows rendered (and navigable with ↑/↓/Tab).
 priv const TUI_POPUP_MAX_ROWS: u64 = 5
 
@@ -1344,6 +1603,9 @@ priv fn draw_header(state: ComposerState, mut v: tui.View<TuiMsg>) {
         if !state.config.active_profile.is_empty() {
             v.text("· profile ${state.config.active_profile}", foreground: th.accent.foreground, attributes: th.accent.attributes, bold: true)
         }
+        if !state.session_title.is_empty() {
+            v.text("· ${state.session_title}", foreground: th.quiet.foreground, attributes: th.quiet.attributes)
+        }
         v.spacer(.Fill, .fixed(1))
         v.text("turn ${state.metrics.turns}", foreground: th.quiet.foreground, attributes: th.quiet.attributes)
     }
@@ -1399,11 +1661,79 @@ priv fn draw_welcome(state: ComposerState, mut v: tui.View<TuiMsg>) {
             v.text("Cold start. Still a pulse.", foreground: th.title.foreground, bold: true, align: .Center)
             v.spacer(.fixed(1), .fixed(1))
         }
+        if state.view.content_height >= 6u64 && state.view.content_width >= 50u64 {
+            let tip = welcome_format_tip(welcome_pick_tip(state), state)
+            v.text(tip, foreground: th.quiet.foreground, align: .Center, height: .fixed(1), cut: .Right)
+            v.spacer(.fixed(1), .fixed(1))
+        }
         if state.view.content_height >= 2u64 {
             let hint = if state.view.content_width >= 56u64 { "Type a prompt below  ·  /help  ·  /tasks  ·  /sessions" } else { "Type a prompt below" }
             v.text(hint, foreground: th.quiet.foreground, align: .Center, height: .fixed(1), cut: .Right)
         }
     }
+}
+
+/// Welcome tips: short, honest-to-this-TUI lines shown under the tagline on
+/// an empty transcript. `{key:<action>}` placeholders render the effective
+/// chord for that action (item-1 keybindings), so overrides stay visible
+/// here too. Mirrors the upstream OMP `ui/welcome` tips idea.
+priv fn welcome_tips() -> Vec<str> {
+    [
+        "Press {key:app.sessions.toggle} for the session list; Enter resumes, {key:app.sessions.toggle} closes it",
+        "{key:app.tools.expand} on a finished tool card toggles between its one-line and full output",
+        "{key:app.history.prev} / {key:app.history.next} walk past prompts; {key:app.history.search} searches them",
+        "{key:app.transcript.top} jumps to the earliest transcript row; {key:app.transcript.bottom} follows the tail again",
+        "Your draft mirror-saves beside the session journal — /sessions resume and keep typing",
+        "Tab completes slash commands and their arguments; @ mentions files and paths",
+        "Kill ring: Ctrl+W / Ctrl+U / Ctrl+K cut, Ctrl+Y yanks, Alt+Y cycles older kills",
+        "Context getting heavy? /compact the conversation, /tasks cancels a turn",
+        "Turn /goal on and the agent keeps working through long tasks on its own",
+        "Sessions live under ~/.rainbowblood/sessions/<timestamp>/session.jsonl",
+    ]
+}
+
+/// The session's tip: a small deterministic hash of the journal path picks
+/// one line, so the same session always shows the same tip but different
+/// sessions vary.
+priv fn welcome_pick_tip(state: ComposerState) -> str {
+    let tips = welcome_tips()
+    let h: u64 = 0
+    for c: u32 in state.session_path.chars() {
+        h = (h * 31u64 + c.to_u64()) % 1000003u64
+    }
+    tips[h % tips.len()].clone()
+}
+
+/// Expand `{key:<action>}` placeholders to the effective chord labels;
+/// an unbound or unknown action keeps the placeholder as written.
+priv fn welcome_format_tip(tip: str, state: ComposerState) -> str {
+    let out: Vec<str> = []
+    let rest: str = tip.clone()
+    while true {
+        let start = try { std.text.find(rest, "{key:")? } catch { std.NotFound { .. } => rest.len() }
+        if start >= rest.len() {
+            out.push(rest.clone())
+            break
+        }
+        out.push(rest[0u64..start].clone())
+        let tail = rest[start + 5u64..].clone()
+        let end = try { std.text.find(tail, "}")? } catch { std.NotFound { .. } => tail.len() }
+        if end >= tail.len() {
+            out.push(rest[start..].clone())
+            break
+        } else {
+            let close = end
+            let action = tail[0u64..close].clone()
+            let keys = keybinding_effective_keys(state, action.clone())
+            if keys.is_empty() {
+                out.push("{key:${action}}")
+            } else {
+                out.push(keybinding_label(keys))
+            }
+            rest = tail[close + 1u64..].clone()
+        }
+    }
+    std.text.join(out, "")
 }
 
 priv fn transcript_source_rows(window: rainbowblood.TranscriptWindow, viewport_h: u64, scrolled: bool) -> (Vec<rainbowblood.RawRow>, rainbowblood.MarkdownContext) {
@@ -1563,11 +1893,18 @@ priv fn draw_huds(state: ComposerState, mut v: tui.View<TuiMsg>, content_width: 
 priv fn draw_status_bar(state: ComposerState, mut v: tui.View<TuiMsg>) {
     let th = v.theme()
     let status_pen = if state.busy { th.warn } else { th.ok }
-    let status_text = if state.busy { "● working..." } else { "● ready" }
+    // Animated spinner glyph while a turn or tool runs; the SpinnerTick
+    // stream advances `spinner_frame` and the frame redraws each tick
+    // (m00680 busy spinner).
+    let status_text = if state.busy {
+        "${spinner_glyph_at(state.spinner_frame)} working..."
+    } else {
+        "● ready"
+    }
     v.row(tui.Box { width: .Fill, height: .fixed(1), padding: .x(1), gap: 1, background: th.raised, align: .Center }) { mut v =>
         v.text(status_text, foreground: status_pen.foreground, attributes: status_pen.attributes, bold: true)
-        if state.queued_prompts > 0u64 {
-            v.text("${state.queued_prompts} queued", foreground: th.warn.foreground)
+        if state.queued_texts.len() > 0u64 {
+            v.text("${state.queued_texts.len()} queued", foreground: th.warn.foreground)
         }
         if state.metrics.tools_started > 0u64 {
             v.text("tools ${state.metrics.tools_done}/${state.metrics.tools_started}", foreground: th.quiet.foreground, attributes: th.quiet.attributes)
@@ -3235,23 +3572,7 @@ priv fn queue_goal_prompt(
     prompt_sink: std.sync.Sink<TuiInput>,
     text: str
 ) needs { std.sys.Fs } {
-    match prompt_sink.try_send(TuiInput.Prompt { text: text.clone() }) {
-        .Ok(()) => {
-            record_prompt_history(mut state, text.clone())
-            state.last_prompt = text.clone()
-            state.busy = true
-            state.frame.done = false
-            state.selection.clear()
-            state.dragging = false
-            state.scroll_from_bottom = 0u64
-            state.status_note = ""
-            state.metrics.note_user_input(text.len())
-            finalize_turn_output(mut state)
-            state.queued_prompts += 1u64
-            state.status_note = "queued: ${rainbowblood.clip_one_line(text.clone(), 90u64)}"
-        },
-        .Err(_) => push_ui_status(mut state, "prompt queue is full; try again"),
-    }
+    let _ = submit_user_prompt(mut state, prompt_sink, text)
 }
 
 priv fn process_goal_slash_command(
@@ -3293,23 +3614,7 @@ priv fn process_slash_command(
             }
             let expanded = rainbowblood.expand_custom_command(spec, args.clone())
             state.composer.clear()
-            match prompt_sink.try_send(TuiInput.Prompt { text: expanded.clone() }) {
-                .Ok(()) => {
-                    record_prompt_history(mut state, expanded.clone())
-                    state.last_prompt = expanded.clone()
-                    state.busy = true
-                    state.frame.done = false
-                    state.selection.clear()
-                    state.dragging = false
-                    state.scroll_from_bottom = 0u64
-                    state.status_note = ""
-                    state.metrics.note_user_input(expanded.len())
-                    finalize_turn_output(mut state)
-                    state.queued_prompts += 1u64
-                    state.status_note = "queued: ${rainbowblood.clip_one_line(expanded, 90u64)}"
-                },
-                .Err(_) => push_line(mut state.frame, "error: prompt queue is full\n"),
-            }
+            let _ = submit_user_prompt(mut state, prompt_sink, expanded)
             return .Some(.Redraw)
         },
     }
@@ -3818,23 +4123,7 @@ priv fn process_slash_command(
             if !hint.is_empty() {
                 prompt_text.push(" Use this commit message guidance: ${hint}")
             }
-            match prompt_sink.try_send(TuiInput.Prompt { text: prompt_text.clone() }) {
-                .Ok(()) => {
-                    record_prompt_history(mut state, prompt_text.clone())
-                    state.last_prompt = prompt_text.clone()
-                    state.busy = true
-                    state.frame.done = false
-                    state.selection.clear()
-                    state.dragging = false
-                    state.scroll_from_bottom = 0u64
-                    state.status_note = ""
-                    state.metrics.note_user_input(prompt_text.len())
-                    finalize_turn_output(mut state)
-                    state.queued_prompts += 1u64
-                    state.status_note = "queued: ${rainbowblood.clip_one_line(prompt_text, 90u64)}"
-                },
-                .Err(_) => push_line(mut state.frame, "error: prompt queue is full\n"),
-            }
+            let _ = submit_user_prompt(mut state, prompt_sink, prompt_text)
             .Some(.Redraw)
         },
         .Goal => process_goal_slash_command(mut state, args.clone(), prompt_sink),
@@ -3861,23 +4150,7 @@ priv fn process_slash_command(
                     let _ = prompt_sink.try_send(TuiInput.PlanMode { enabled: true })
                 }
                 let prompt_text = raw.clone()
-                match prompt_sink.try_send(TuiInput.Prompt { text: prompt_text.clone() }) {
-                    .Ok(()) => {
-                        record_prompt_history(mut state, prompt_text.clone())
-                        state.last_prompt = prompt_text.clone()
-                        state.busy = true
-                        state.frame.done = false
-                        state.selection.clear()
-                        state.dragging = false
-                        state.scroll_from_bottom = 0u64
-                        state.status_note = ""
-                        state.metrics.note_user_input(prompt_text.len())
-                        finalize_turn_output(mut state)
-                        state.queued_prompts += 1u64
-                        state.status_note = "queued: ${rainbowblood.clip_one_line(prompt_text, 90u64)}"
-                    },
-                    .Err(_) => push_ui_status(mut state, "prompt queue is full; try again"),
-                }
+                let _ = submit_user_prompt(mut state, prompt_sink, prompt_text)
                 push_ui_status(mut state, "Plan mode: on (read-only tools)")
             }
             .Some(.Redraw)
@@ -4190,7 +4463,7 @@ priv fn draw_slash_popup(state: ComposerState, suggestions: [SlashSuggestion], m
     }
 }
 
-priv fn draw_key_hints(mut v: tui.View<TuiMsg>, busy: bool) {
+priv fn draw_key_hints(state: ComposerState, mut v: tui.View<TuiMsg>, busy: bool) {
     let hints: Vec<tui.kit.KeyHint> = [
         tui.kit.KeyHint { key: "Enter", label: "send" },
     ]
@@ -4202,11 +4475,32 @@ priv fn draw_key_hints(mut v: tui.View<TuiMsg>, busy: bool) {
     let room = if busy && width > 12u64 { width - 12u64 } else { width }
     if room >= 50u64 { hints.push(tui.kit.KeyHint { key: "Shift+Enter", label: "newline" }) }
     if room >= 118u64 { hints.push(tui.kit.KeyHint { key: "PgUp/Dn", label: "scroll" }) }
+    if room >= 118u64 {
+        hints.push(tui.kit.KeyHint { key: keybinding_label(keybinding_effective_keys(state, "app.transcript.top")), label: "top" })
+        hints.push(tui.kit.KeyHint { key: keybinding_label(keybinding_effective_keys(state, "app.transcript.bottom")), label: "tail" })
+    }
     if room >= 28u64 { hints.push(tui.kit.KeyHint { key: "/", label: "commands" }) }
-    if room >= 100u64 { hints.push(tui.kit.KeyHint { key: "Ctrl+B", label: "sessions" }) }
-    if room >= 82u64 { hints.push(tui.kit.KeyHint { key: "Ctrl+R", label: "history" }) }
+    if room >= 100u64 { hints.push(tui.kit.KeyHint { key: keybinding_label(keybinding_effective_keys(state, "app.sessions.toggle")), label: "sessions" }) }
+    if room >= 100u64 { hints.push(tui.kit.KeyHint { key: keybinding_label(keybinding_effective_keys(state, "app.tools.expand")), label: "tool out" }) }
+    if room >= 82u64 { hints.push(tui.kit.KeyHint { key: keybinding_label(keybinding_effective_keys(state, "app.history.search")), label: "history" }) }
+    if room >= 82u64 && state.queued_texts.len() > 0u64 { hints.push(tui.kit.KeyHint { key: keybinding_label(keybinding_effective_keys(state, "app.message.dequeue")), label: "dequeue" }) }
     if room >= 64u64 { hints.push(tui.kit.KeyHint { key: "Ctrl+C", label: "quit" }) }
     tui.kit.key_hints(mut v, "tui-hints", hints)
+}
+
+/// One row per held queued prompt, oldest first, with a restore hint on the
+/// first row. Drawn between the status bar and the slash popup so the queue
+/// stays visible above the composer while a turn runs.
+priv fn draw_queued_band(state: ComposerState, mut v: tui.View<TuiMsg>, width: u64, rows: u64) {
+    let th = v.theme()
+    let dequeue_label = keybinding_label(keybinding_effective_keys(state, "app.message.dequeue"))
+    for i in 0u64..rows {
+        let clipped = rainbowblood.clip_one_line(state.queued_texts[i].clone(), width)
+        let line = if i == 0u64 { "⏳ ${clipped} · ${dequeue_label} restores" } else { "⏳ ${clipped}" }
+        v.row(tui.Box { width: .Fill, height: .fixed(1), padding: .x(1), background: th.base }) { mut v =>
+            v.text(line, foreground: th.warn.foreground, attributes: th.warn.attributes)
+        }
+    }
 }
 
 /// Renders the full-screen interactive TUI: header/model info, KV gauge,
@@ -4249,7 +4543,12 @@ priv fn composer_draw(mut state: ComposerState, mut v: tui.View<TuiMsg>) {
         suggestions.len()
     }
     let gap = if total_rows >= 11u64 { 1u64 } else { 0u64 }
-    let chrome = 5u64 + gap + box_rows + popup_rows
+    // A held-prompt band under the status bar lists queued work (OMP dock
+    // queue parity); its rows shrink the transcript like the popup does.
+    let queued_rows = if state.queued_texts.len() > 0u64 {
+        if state.queued_texts.len() > 3u64 { 3u64 } else { state.queued_texts.len() }
+    } else { 0u64 }
+    let chrome = 5u64 + gap + box_rows + popup_rows + queued_rows
     // Reserve the HUD band (todo under 18 rows is folded into the status
     // bar) so the transcript keeps the remaining rows.
     let chat_cols_pre = if state.sidebar.open { (if total_cols > sidebar_width_for(total_cols) + 1u64 { total_cols - sidebar_width_for(total_cols) - 1u64 } else { 0u64 }) } else { total_cols }
@@ -4289,6 +4588,9 @@ priv fn composer_draw(mut state: ComposerState, mut v: tui.View<TuiMsg>) {
         }
         draw_huds(state, mut v, content_width, total_rows)
         draw_status_bar(state, mut v)
+        if queued_rows > 0u64 {
+            draw_queued_band(state, mut v, content_width, queued_rows)
+        }
         if popup_rows > 0u64 {
             draw_slash_popup(state, suggestions.view_of(), mut v)
         }
@@ -4296,12 +4598,12 @@ priv fn composer_draw(mut state: ComposerState, mut v: tui.View<TuiMsg>) {
             v.spacer(.Fill, .fixed(1))
         }
         draw_composer(state, mut v, composer_view)
-        draw_key_hints(mut v, state.busy)
+        draw_key_hints(state, mut v, state.busy)
         if state.overlay.kind is OverlayKind.Stats {
             draw_stats_overlay(state, mut v)
         }
     }
-    state.view.draft_row = 3u64 + transcript_h + hud_rows + 1u64 + popup_rows + gap + 1u64
+    state.view.draft_row = 3u64 + transcript_h + hud_rows + 1u64 + queued_rows + popup_rows + gap + 1u64
     state.view.draft_lines = composer_view.lines
     state.view.content_col = if sidebar_w > 0u64 { sidebar_w + 2u64 } else { 1u64 }
 }
@@ -4555,6 +4857,39 @@ priv fn replace_flow_box_entry(mut state: ComposerState, entry_id: u64, old_rend
     append_flow_box(mut state, new_encoded.clone())
 }
 
+/// Ctrl+O implementation (OMP-parity expand): toggles the newest finished
+/// tool card -- or the one currently expanded -- between its compact preview
+/// and its full output by swapping the stored encodings inside the transcript
+/// window. Returns true when a card was toggled so the caller can redraw.
+priv fn tool_card_expand_toggle(mut state: ComposerState) -> bool {
+    if state.tool_result_order.len() == 0u64 {
+        return false
+    }
+    let expand_now = state.tool_expand
+    let already = match expand_now {
+        .Some(_) => true,
+        .None => false,
+    }
+    let id = match expand_now {
+        .Some(active) => active,
+        .None => state.tool_result_order[state.tool_result_order.len() - 1u64],
+    }
+    let rec = match state.tool_results.lookup(id) {
+        .Some(rec) => rec,
+        .None => return false,
+    }
+    if already {
+        replace_flow_box_entry(mut state, id, rec.full.clone(), rec.compact.clone())
+        state.tool_expand = .None
+        state.status_note = "collapsed ${rec.name} output · Ctrl+O re-expands"
+    } else {
+        replace_flow_box_entry(mut state, id, rec.compact.clone(), rec.full.clone())
+        state.tool_expand = .Some(id)
+        state.status_note = "full ${rec.name} output · Ctrl+O collapses"
+    }
+    true
+}
+
 priv fn pending_tool_index(state: ComposerState, call_id: str) -> Option<u64> {
     let i = 0u64
     while i < state.pending_tools.len() {
@@ -4600,9 +4935,19 @@ priv fn render_pending_tool_box(mut state: ComposerState, pending: PendingToolVi
     }
     // Show this call's result, not a snapshot of every agent in the HUD.
     let phases = if pending.name == "todo" && ok { rainbowblood.load_session_todos(state.session_path) } else { [] }
-    let encoded = rainbowblood.completed_tool_card(pending.name, pending.arguments, ok, output, error, pending.duration_ms, phases)
+    let name = pending.name.clone()
+    let arguments = pending.arguments.clone()
+    let phases = if name == "todo" && ok { rainbowblood.load_session_todos(state.session_path) } else { [] }
+    let encoded = rainbowblood.completed_tool_card(name.clone(), arguments.clone(), ok, output.clone(), error.clone(), pending.duration_ms, phases.clone())
+    // Keep the full-output encoding beside the compact one so Ctrl+O can
+    // expand the card to its whole result and collapse it again (m00680).
+    let full_encoded = rainbowblood.completed_tool_card_expanded(name.clone(), arguments.clone(), ok, output.clone(), error.clone(), pending.duration_ms, phases)
     match pending.entry_id {
         .Some(id) => {
+            state.tool_results.insert(id, ToolResultRec { name: name.clone(), compact: encoded.clone(), full: full_encoded.clone() })
+            if !state.tool_result_order.contains(id) {
+                state.tool_result_order.push(id)
+            }
             if !pending.rendered.is_empty() {
                 // The running box was already placed in the transcript; swap it
                 // for the completed result box in place.
@@ -4771,6 +5116,11 @@ priv fn composer_update(
         return .Redraw
     }
     if msg is .SessionChanged { path, title, resumed } {
+        // Persist the outgoing session's draft before switching: an
+        // interrupted switch must not lose unsent text (m00680 draft
+        // persistence).
+        save_session_draft(mut state)
+        let previous = state.session_path.clone()
         state.session_path = path.clone()
         state.config.session_path = path.clone()
         state.session_title = title.clone()
@@ -4795,6 +5145,19 @@ priv fn composer_update(
         // The sidebar's listing is reloaded when it opens (and on Ctrl+B), so
         // here only the current-row marker/selection are re-pointed without I/O.
         sidebar_mark_current(mut state)
+        // A real session switch moves the composer to the new session: the
+        // outgoing draft was already saved above, the incoming session's own
+        // saved draft (if any) is restored in its place. Same-path
+        // re-broadcasts never touch the composer, so live text survives them.
+        if path != previous {
+            state.composer.clear()
+            state.pastes = []
+            let draft = load_session_draft(session_draft_path(path.clone()))
+            if !draft.is_empty() {
+                state.composer.set_text(draft)
+                state.status_note = "draft restored"
+            }
+        }
         return .Redraw
     }
     if msg is .ConfigUpdated { config } {
@@ -4869,11 +5232,11 @@ priv fn composer_update(
             // running: poll the subagent tracker so running agents show in
             // the HUD band instead of a bare "working...".
             state.hud_tick = state.hud_tick + 1u64
+            state.spinner_frame = state.spinner_frame + 1u64
             if state.hud_tick % 10u64 == 0u64 {
                 refresh_huds(mut state)
-                return .Redraw
             }
-            return .None
+            return .Redraw
         }
         if !state.thinking_indicator_live || thinking_full(state) {
             return .None
@@ -5201,6 +5564,170 @@ pub fn composer_complete_path(mut state: ComposerState) -> Option<tui.Action> ne
     .Some(.Redraw)
 }
 
+/// Argument vocabulary for a slash command's first argument, used by Tab to
+/// complete `/effort hi` → high, `/provider oll` → ollama, `/model dee` →
+/// deepseek… Commands whose argument is free-form (a commit message, an
+/// export path, a new session title) yield an empty list so Tab falls
+/// through to path completion instead.
+priv fn slash_argument_vocab(state: ComposerState, action: SlashAction) -> Vec<str> {
+    let out: Vec<str> = []
+    if action is .Model {
+        let i = 0u64
+        while i < state.config.models.len() {
+            let id = state.config.models[i].id.clone()
+            if !out.contains(id.clone()) {
+                out.push(id)
+            }
+            i = i + 1u64
+        }
+        if !state.config.model.is_empty() && !out.contains(state.config.model.clone()) {
+            out.push(state.config.model.clone())
+        }
+        out.push("next")
+        out.push("prev")
+        out.push("refresh")
+    }
+    if action is .Provider {
+        out.push("ollama")
+        out.push("llama_cpp")
+        out.push("lm_studio")
+        out.push("vllm")
+        out.push("openai_compatible")
+        out.push("openai")
+        out.push("openai_codex")
+        out.push("anthropic")
+        out.push("google")
+        out.push("openrouter")
+        out.push("discover")
+        out.push("refresh")
+    }
+    if action is .Effort {
+        out.push("off")
+        out.push("minimal")
+        out.push("low")
+        out.push("medium")
+        out.push("high")
+        out.push("xhigh")
+        out.push("max")
+        out.push("default")
+        out.push("next")
+        out.push("prev")
+        out.push("status")
+    }
+    if action is .Plan { out.push("on")
+        out.push("off")
+    }
+    if action is .Mode {
+        out.push("plan")
+        out.push("act")
+        out.push("status")
+    }
+    if action is .Thinking {
+        out.push("on")
+        out.push("off")
+        out.push("status")
+    }
+    if action is .Advisor {
+        out.push("on")
+        out.push("off")
+        out.push("status")
+    }
+    if action is .Sidebar {
+        out.push("on")
+        out.push("off")
+        out.push("toggle")
+        out.push("status")
+    }
+    if action is .Sessions {
+        out.push("new")
+        out.push("list")
+        out.push("info")
+        out.push("rename")
+        out.push("fork")
+        out.push("delete")
+    }
+    if action is .Goal {
+        out.push("set")
+        out.push("show")
+        out.push("pause")
+        out.push("resume")
+        out.push("drop")
+        out.push("budget")
+        out.push("off")
+    }
+    if action is .Tasks { out.push("cancel") }
+    if action is .Profiles {
+        out.push("list")
+        out.push("use")
+        out.push("show")
+        out.push("new")
+        out.push("delete")
+    }
+    if action is .Prompt { out.push("sections") }
+    if action is .Compact { out.push("focus") }
+    out
+}
+
+/// Tab-completes the first argument of a known slash command (`/effort hi`
+/// → `/effort high `, `/provider oll` → `/provider ollama `). Only engages
+/// when a slash command with a bounded argument vocabulary is being typed
+/// and the typed argument sits at the very end of the draft (upstream's `$`
+/// anchor); anything else falls through to the plain path completion below.
+pub fn composer_complete_slash_argument(mut state: ComposerState) -> Option<tui.Action> {
+    let parsed = parse_slash(state.composer.text())
+    let .Some(parsed) = parsed else {
+        return .None
+    }
+    if parsed.args.is_empty() {
+        return .None
+    }
+    let command = match find_slash_command(parsed.name.clone()) {
+        .Some(cmd) => cmd,
+        .None => return .None,
+    }
+    let vocab = slash_argument_vocab(state, command.action)
+    if vocab.len() == 0u64 {
+        return .None
+    }
+    let draft = state.composer.text()
+    let args = parsed.args
+    // Only complete when the argument is the tail of the draft, so the
+    // replace span is exact.
+    if !draft.ends_with(args.clone()) {
+        return .None
+    }
+    let candidates: Vec<str> = []
+    let i = 0u64
+    while i < vocab.len() {
+        let cand = vocab[i].clone()
+        if cand.starts_with(args.clone()) && !candidates.contains(cand.clone()) {
+            candidates.push(cand.clone())
+        }
+        i = i + 1u64
+    }
+    if candidates.len() == 0u64 {
+        return .None
+    }
+    let args_start = draft.len() - args.len()
+    if candidates.len() == 1u64 {
+        let chosen = candidates[0u64].clone()
+        let _ = state.composer.replace_range(args_start, draft.len(), "${chosen} ")
+        state.history = tui_history_note_edit(state.history)
+        state.status_note = "completed /${command.name} ${chosen}".clone()
+        return .Some(.Redraw)
+    }
+    let prefix = path_common_prefix(args.clone(), candidates.clone())
+    if prefix is .Some(shared) {
+        let _ = state.composer.replace_range(args_start, draft.len(), shared.clone())
+        state.history = tui_history_note_edit(state.history)
+        let remaining = path_candidate_summary(candidates.clone(), 6u64)
+        state.status_note = "${shared} → ${remaining}".clone()
+        return .Some(.Redraw)
+    }
+    state.status_note = "${args} → ${path_candidate_summary(candidates, 6u64)}".clone()
+    .Some(.Redraw)
+}
+
 /// True when a parsed slash command is destructive and must be refused while
 /// a turn is running: /clear, /new, /sessions new, /sessions delete confirm.
 /// The slash layer cannot cancel a live turn, and OMP detaches the draft in
@@ -5284,6 +5811,7 @@ priv fn composer_on_key(
         state.quit_armed = true
         state.composer.clear()
         state.pastes = []
+        save_session_draft(mut state)
         state.status_note = "draft cleared · Ctrl+C again to quit"
         state.history = tui_history_note_edit(state.history)
         return tui.Action.Redraw
@@ -5295,11 +5823,12 @@ priv fn composer_on_key(
         .Key { code, mods, kind } => tui.KeyEvent { code, mods, kind },
         _ => return tui.Action.None,
     }
-    // Ctrl+B toggles the left session list from anywhere in the composer.
-    if key.kind == terminal.KEY_PRESS && (key.mods & terminal.MOD_CTRL) != 0u8 && (key.mods & (terminal.MOD_SHIFT | terminal.MOD_ALT)) == 0u8 && key.code == 'b' {
+    // The sessions-toggle chord shows the left session list from anywhere in
+    // the composer (default Ctrl+B; rebind via config keybindings).
+    if keybinding_match(state, "app.sessions.toggle", key) {
         sidebar_toggle(mut state)
         state.status_note = if state.sidebar.open {
-            "session list on · ↑/↓ select · Enter resume · Ctrl+B close"
+            "session list on · ↑/↓ select · Enter resume · ${keybinding_label(keybinding_effective_keys(state, "app.sessions.toggle"))} close"
         } else {
             "session list off"
         }
@@ -5361,6 +5890,12 @@ priv fn composer_on_key(
             state.history = tui_history_note_edit(state.history)
             return tui.Action.Redraw
         }
+        // A known slash command with a typed argument (`/effort hi`,
+        // `/provider oll`) completes the argument's vocabulary before the
+        // argument is tried as a path.
+        if composer_complete_slash_argument(mut state) is .Some(action) {
+            return action
+        }
         // No slash popup: Tab completes the path token at the caret. An `@`
         // token is an OMP mention (completed against the same directory
         // listing); any other token is a plain UNIX-style path completion.
@@ -5406,23 +5941,24 @@ priv fn composer_on_key(
         // Replace the token (@query) with @completion; the caret lands at the
         // end of the inserted text.
         let _ = state.composer.replace_range(mention.start, mention.end, "@${completion}")
+        save_session_draft(mut state)
         state.history = tui_history_note_edit(state.history)
         return tui.Action.Redraw
     }
     let ctrl_only = (key.mods & terminal.MOD_CTRL) != 0u8 && (key.mods & (terminal.MOD_SHIFT | terminal.MOD_ALT)) == 0u8
-    if ctrl_only && key.code == 'p' {
+    if keybinding_match(state, "app.history.prev", key) {
         if history_step_composer(mut state, -1i64) {
             return tui.Action.Redraw
         }
         return .None
     }
-    if ctrl_only && key.code == 'n' {
+    if keybinding_match(state, "app.history.next", key) {
         if history_step_composer(mut state, 1i64) {
             return tui.Action.Redraw
         }
         return .None
     }
-    if ctrl_only && key.code == 'r' {
+    if keybinding_match(state, "app.history.search", key) {
         overlay_open_history(mut state)
         return tui.Action.Redraw
     }
@@ -5435,24 +5971,83 @@ priv fn composer_on_key(
     if key.kind == terminal.KEY_PRESS {
         let alt = (key.mods & terminal.MOD_ALT) != 0u8
         if (ctrl_only && key.code == 'w') || (alt && key.code == terminal.KEY_BACKSPACE) || (ctrl_only && key.code == terminal.KEY_BACKSPACE) {
-            return composer_kill_backward(mut state)
+            let action = composer_kill_backward(mut state)
+            save_session_draft(mut state)
+            return action
         }
         if ctrl_only && key.code == 'u' {
-            return composer_kill_line_backward(mut state)
+            let action = composer_kill_line_backward(mut state)
+            save_session_draft(mut state)
+            return action
         }
         if ctrl_only && key.code == 'k' {
-            return composer_kill_line_forward(mut state)
+            let action = composer_kill_line_forward(mut state)
+            save_session_draft(mut state)
+            return action
         }
         if (alt && key.code == 'd') || (alt && key.code == terminal.KEY_DELETE) || (ctrl_only && key.code == terminal.KEY_DELETE) {
-            return composer_kill_forward(mut state)
+            let action = composer_kill_forward(mut state)
+            save_session_draft(mut state)
+            return action
         }
         if ctrl_only && key.code == 'y' {
-            return composer_yank(mut state)
+            let action = composer_yank(mut state)
+            save_session_draft(mut state)
+            return action
         }
         if alt && key.code == 'y' {
-            return composer_yank_pop(mut state)
+            let action = composer_yank_pop(mut state)
+            save_session_draft(mut state)
+            return action
         }
     }
+
+    // The tools-expand chord flips the latest finished tool card between its
+    // compact preview and its full output (OMP parity; default Ctrl+O).
+    if keybinding_match(state, "app.tools.expand", key) {
+        if tool_card_expand_toggle(mut state) {
+            return tui.Action.Redraw
+        }
+        return .None
+    }
+    // transcript.top / transcript.bottom anchor the viewport to the earliest
+    // retained row or back to the live tail (default Ctrl+Home / Ctrl+End).
+    if keybinding_match(state, "app.transcript.top", key) {
+        state.scroll_anchor = .None
+        state.scroll_from_bottom = std.u64.MAX
+        state.status_note = "at the earliest transcript rows · ${keybinding_label(keybinding_effective_keys(state, "app.transcript.bottom"))} follows the tail"
+        return .Redraw
+    }
+    if keybinding_match(state, "app.transcript.bottom", key) {
+        state.scroll_anchor = .None
+        state.scroll_from_bottom = 0u64
+        state.status_note = "following the transcript tail"
+        return .Redraw
+    }
+    // app.message.dequeue pulls the last held prompt back into the composer
+    // for editing (OMP parity; default Alt+Up). Only held prompts are
+    // restorable — the one already handed to the producer keeps running.
+    if keybinding_match(state, "app.message.dequeue", key) {
+        if state.queued_texts.len() == 0u64 {
+            state.status_note = "no queued messages to restore"
+            return .Redraw
+        }
+        let popped: Option<str> = try {
+            .Some(state.queued_texts.pop()?)
+        } catch {
+            std.NotFound {} => .None,
+        }
+        let .Some(text) = popped else {
+            state.status_note = "no queued messages to restore"
+            return .Redraw
+        }
+        if state.queued_prompts > 0u64 { state.queued_prompts -= 1u64 }
+        state.composer.set_text(text.clone())
+        save_session_draft(mut state)
+        state.status_note = "restored a queued message to the composer"
+        return .Redraw
+    }
+
     if key.kind == terminal.KEY_PRESS && key.mods == 0u8 && (key.code == terminal.KEY_UP || key.code == terminal.KEY_DOWN) {
         // The slash popup owns ↑/↓ while it is visible; history recall only
         // runs when no popup is showing.
@@ -5502,6 +6097,7 @@ priv fn composer_on_key(
                 let count = if suggestions.len() > TUI_POPUP_MAX_ROWS { TUI_POPUP_MAX_ROWS } else { suggestions.len() }
                 let selected = if state.popup_selected < count { state.popup_selected } else { count - 1u64 }
                 state.composer.set_text("/${suggestions[selected].name} ")
+                save_session_draft(mut state)
                 state.popup_selected = 0u64
                 state.popup_dismissed = false
                 state.history = tui_history_note_edit(state.history)
@@ -5517,44 +6113,30 @@ priv fn composer_on_key(
                 }
                 state.composer.clear()
                 state.pastes = []
+                save_session_draft(mut state)
                 return match process_slash_command(mut state, parsed, prompt_sink) {
                     .Some(action) => action,
                     .None => tui.Action.Redraw,
                 }
             }
-            match prompt_sink.try_send(TuiInput.Prompt { text: text.clone() }) {
-                .Ok(()) => {
-                    record_prompt_history(mut state, text.clone())
-                    // A successful submit ends browsing: the recalled text is
-                    // gone, so the next recall starts fresh from the newest
-                    // entry instead of a stale index and captured draft.
-                    state.history = tui_history_note_edit(state.history)
-                    state.composer.clear()
-                    state.pastes = []
-                    state.popup_selected = 0u64
-                    state.popup_dismissed = false
-                    state.last_prompt = text.clone()
-                    state.busy = true
-                    state.turn_errored = false
-                    state.frame.done = false
-                    state.selection.clear()
-                    state.dragging = false
-                    state.scroll_from_bottom = 0u64
-                    state.status_note = ""
-                    state.metrics.note_user_input(text.len())
-                    finalize_turn_output(mut state)
-                    state.queued_prompts += 1u64
-                    state.status_note = "queued: ${rainbowblood.clip_one_line(text, 90u64)}"
-                },
-                .Err(_) => {
-                    push_line(mut state.frame, "error: prompt queue is full")
-                },
+            let accepted = submit_user_prompt(mut state, prompt_sink, text)
+            if accepted {
+                // A successful submit ends browsing: the recalled text is
+                // gone, so the next recall starts fresh from the newest
+                // entry instead of a stale index and captured draft.
+                state.history = tui_history_note_edit(state.history)
+                state.composer.clear()
+                state.pastes = []
+                save_session_draft(mut state)
+                state.popup_selected = 0u64
+                state.popup_dismissed = false
             }
             return tui.Action.Redraw
         },
         .Cancel => {
             state.composer.clear()
             state.pastes = []
+            save_session_draft(mut state)
             state.popup_selected = 0u64
             state.popup_dismissed = false
             state.history = tui_history_note_edit(state.history)
@@ -5569,6 +6151,7 @@ priv fn composer_on_key(
             if state.kill_ring.last_was_yank {
                 state.kill_ring = kill_ring_note_edit(state.kill_ring)
             }
+            save_session_draft(mut state)
             return tui.Action.Redraw
         },
         .None => {
@@ -5858,11 +6441,13 @@ priv fn composer_on_event(
                         state.pastes.push(pasted.clone())
                         let chip = paste_chip(state.pastes.len())
                         let _ = state.composer.insert(chip)
+                        save_session_draft(mut state)
                         state.history = tui_history_note_edit(state.history)
                         state.status_note = "pasted ${slen} chars as ${chip} (expands on send)".clone()
                         return .Redraw
                     }
                     let _ = state.composer.paste(pasted)
+                    save_session_draft(mut state)
                     state.history = tui_history_note_edit(state.history)
                     return .Redraw
                 }
@@ -6188,6 +6773,42 @@ priv fn producer_turn_scoped(
     continue_goal
 }
 
+/// The env patch handed to the engine fork: config path, optional session
+/// id, the TUI-allocated session path (so the engine persists the journal
+/// under the path the frontend chose), and interactive-broker wiring. The
+/// engine applies this via `Config.with_env` on SessionStart.
+ priv fn tui_engine_env_patch(config: rainbowblood.Config, config_path: str, interactive_fallback: str) -> std.sys.EnvPatch fails { std.Malformed } {
+    let patch = std.sys.EnvPatch.new()
+        .set("HARNESS_CONFIG_PATH", config_path.clone())?
+    if !config.session_id.trim().is_empty() {
+        patch = patch.set("HARNESS_SESSION_ID", config.session_id.clone())?
+    }
+    if !config.session_path.trim().is_empty() {
+        patch = patch.set(rainbowblood.HARNESS_SESSION_PATH_ENV, config.session_path.clone())?
+    }
+    patch
+        .set(rainbowblood.INTERACTIVE_FLAG_ENV, "1")?
+        .set(rainbowblood.INTERACTIVE_DIR_ENV, interactive_fallback.clone())?
+}
+
+test "tui engine env patch carries the TUI-allocated session path" {
+    // The engine reloads config from disk on SessionStart; the TUI-allocated
+    // session path reaches it only through the env patch (Config.with_env).
+    // A configured path must be set; an empty one must stay unset so a
+    // workspace/explicit session from other layers is not masked.
+    let with_session = tui_engine_env_patch(rainbowblood.Config { session_path: "/s/my.jsonl", ..rainbowblood.Config.default() }, "/cfg.json", "/fallback")?
+    provide { std.sys.Env.Test, std.sys.Env.Overlay(with_session) } {
+        assert std.sys.Env.var(rainbowblood.HARNESS_SESSION_PATH_ENV) == .Some("/s/my.jsonl")
+        assert std.sys.Env.var("HARNESS_CONFIG_PATH") == .Some("/cfg.json")
+        assert std.sys.Env.var(rainbowblood.INTERACTIVE_FLAG_ENV) == .Some("1")
+        assert std.sys.Env.var(rainbowblood.INTERACTIVE_DIR_ENV) == .Some("/fallback")
+    }
+    let no_session = tui_engine_env_patch(rainbowblood.Config.default(), "/cfg.json", "/fallback")?
+    provide { std.sys.Env.Test, std.sys.Env.Overlay(no_session) } {
+        assert std.sys.Env.var(rainbowblood.HARNESS_SESSION_PATH_ENV) == .None
+    }
+}
+
 pub fn run_agent_tui(
     mut config: rainbowblood.Config,
     prompt: str,
@@ -6242,6 +6863,9 @@ pub fn run_agent_tui(
         let producer_sink = sink.share()
         let prompt_ch = std.sync.Channel.new<TuiInput>(TUI_PROMPT_CAPACITY)
         let prompt_sink = prompt_ch.sink()
+        // A second handle lets the update closure promote the next queued
+        // prompt into the producer channel when a turn finishes.
+        let prompt_sink_ui = prompt_sink.share()
         // Engine adapter plumbing: the engine consumes EngineCommand from
         // command_ch and emits Event on events_ch; the forwarder and event
         // receiver forks below bridge prompt_ch and the UI inbox.
@@ -6280,14 +6904,7 @@ pub fn run_agent_tui(
         let engine = fork {
             let config_path = task_path.clone()
             let task_patch = try {
-                let patch = std.sys.EnvPatch.new()
-                    .set("HARNESS_CONFIG_PATH", config_path.clone())?
-                if !config.session_id.trim().is_empty() {
-                    patch = patch.set("HARNESS_SESSION_ID", config.session_id.clone())?
-                }
-                patch
-                    .set(rainbowblood.INTERACTIVE_FLAG_ENV, "1")?
-                    .set(rainbowblood.INTERACTIVE_DIR_ENV, interactive_fallback.clone())?
+                tui_engine_env_patch(config.clone(), config_path.clone(), interactive_fallback.clone())?
             } catch {
                 std.Malformed { .. } => std.sys.EnvPatch.new(),
             }
@@ -6599,6 +7216,16 @@ pub fn run_agent_tui(
                 _ => false,
             }
             let action = composer_update(mut s, move msg, quit_requested)
+            // A finished turn promotes the front queued prompt into the
+            // producer channel: one user turn runs at a time while held
+            // prompts stay visible and editable (OMP queue parity).
+            if done && s.queued_texts.len() > 0u64 {
+                let (next, rest) = queue_pop_front(s.queued_texts.clone())
+                s.queued_texts = rest
+                if next is .Some(text) {
+                    let _ = prompt_sink_ui.try_send(TuiInput.Prompt { text })
+                }
+            }
             if refresh_todos { refresh_todo_status(mut s) }
             // Subagent records change on task tool calls too; reload cheaply
             // alongside the todo refresh cadence and on session changes.
@@ -6677,6 +7304,7 @@ pub fn run_agent_tui(
         std.sync.Channel.release(move command_ch)
         std.sync.Channel.release(move events_ch)
         std.sync.Sink.release(move prompt_sink)
+        std.sync.Sink.release(move prompt_sink_ui)
         std.sync.Sink.release(move compaction_sink)
         std.sync.Channel.release(move compaction_entries)
         ui_status
@@ -10056,6 +10684,319 @@ test "a new session resets the KV gauge and header accounting" {
         // The window still reflects the active model, not a stale session view.
         assert state.metrics.context_window == 128_000u64
         assert state.metrics.model == "big"
+    }
+}
+
+test "a composer draft survives a session switch and is restored on resume" {
+    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Clock.Live } {
+        let state = ComposerState.with_config(rainbowblood.Config { session_path: "/sessions/a.jsonl", ..rainbowblood.Config.default() }, "")
+        let quit = std.sync.Atomic.new<u64>(0)
+        // The user types into the composer; every edit mirrors it to the sidecar.
+        state.composer.set_text("my half-written prompt")
+        save_session_draft(mut state)
+        assert load_session_draft("/sessions/a.jsonl.draft") == "my half-written prompt"
+
+        // Switching to another session saves the outgoing draft and, because
+        // the composer is empty, tries to restore the incoming one's draft.
+        let _ = composer_update(mut state, TuiMsg.SessionChanged { path: "/sessions/b.jsonl", title: "B", resumed: true }, quit)
+        assert state.session_path == "/sessions/b.jsonl"
+        assert state.composer.text() == "" // b has no saved draft yet
+
+        // Now b gets a draft of its own, then we come back to a: the sidecar
+        // must bring the half-written prompt back into the composer.
+        state.composer.set_text("draft for b")
+        save_session_draft(mut state)
+        let _ = composer_update(mut state, TuiMsg.SessionChanged { path: "/sessions/a.jsonl", title: "A", resumed: true }, quit)
+        assert state.composer.text() == "my half-written prompt"
+        assert state.status_note == "draft restored"
+    }
+}
+
+test "a draft still in the composer is never clobbered by a re-broadcast" {
+    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Clock.Live } {
+        let state = ComposerState.with_config(rainbowblood.Config { session_path: "/sessions/c.jsonl", ..rainbowblood.Config.default() }, "")
+        let quit = std.sync.Atomic.new<u64>(0)
+        let _ = composer_update(mut state, TuiMsg.SessionChanged { path: "/sessions/c.jsonl", title: "C", resumed: true }, quit)
+        state.composer.set_text("live typing...")
+        // Same session re-broadcast (engine re-emits on startup): unchanged path,
+        // so nothing may replace what the user is actively writing.
+        let _ = composer_update(mut state, TuiMsg.SessionChanged { path: "/sessions/c.jsonl", title: "C", resumed: true }, quit)
+        assert state.composer.text() == "live typing..."
+        assert state.status_note == "" // no bogus "draft restored" note
+    }
+}
+
+test "Ctrl+O expands the newest finished tool card and collapses it again" {
+    provide { std.sys.Env.Test, std.sys.MemFs } {
+        // Seed the compact/full encodings exactly as render_pending_tool_box does
+        // when a tool finishes; the window entries themselves are best-effort here.
+        let state = ComposerState.new()
+        state.tool_results.insert(7u64, ToolResultRec { name: "read", compact: "compact card", full: "FULL OUTPUT CARD" })
+        state.tool_result_order.push(7u64)
+        state.tool_results.insert(6u64, ToolResultRec { name: "ls", compact: "c", full: "f" })
+        state.tool_result_order.push(6u64)
+        // The newest finished tool is expanded first.
+        assert tool_card_expand_toggle(mut state)
+        let expanded = match state.tool_expand { .Some(v) => v, .None => 0u64 }
+        assert expanded == 6u64
+        // Toggling again collapses back to the compact preview.
+        assert tool_card_expand_toggle(mut state)
+        let expanded = match state.tool_expand { .Some(v) => v, .None => 0u64 }
+        assert expanded == 0u64
+        // With no results recorded there is nothing to toggle; the caller
+        // must not redraw.
+        let empty = ComposerState.new()
+        assert !tool_card_expand_toggle(mut empty)
+    }
+}
+
+test "the busy spinner animates on SpinnerTick and the header carries the session title" {
+    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Clock.Live } {
+        let state = ComposerState.with_config(rainbowblood.Config.default(), "")
+        let quit = std.sync.Atomic.new<u64>(0)
+        let _ = composer_update(mut state, TuiMsg.SessionChanged { path: "/s/s.jsonl", title: "my-world", resumed: true }, quit)
+        assert state.session_title == "my-world"
+        let _ = composer_update(mut state, TuiMsg.PromptInjected { text: "go" }, quit)
+        assert state.busy
+        let frame0 = state.spinner_frame
+        let action = composer_update(mut state, TuiMsg.SpinnerTick, quit)
+        assert state.spinner_frame == frame0 + 1u64
+        assert action == tui.Action.Redraw
+    }
+}
+
+test "keybinding overrides rebind actions and hint labels show the effective chord" {
+    provide { std.sys.Env.Test, std.sys.MemFs } {
+        let state = ComposerState.with_config(rainbowblood.Config {
+            keybindings: [
+                rainbowblood.KeybindingOverride { action: "app.tools.expand", keys: "alt+e" },
+                rainbowblood.KeybindingOverride { action: "app.history.prev", keys: "ctrl+alt+p" },
+            ],
+            ..rainbowblood.Config.default()
+        }, "")
+        assert keybinding_effective_keys(state, "app.tools.expand") == "alt+e"
+        assert keybinding_effective_keys(state, "app.history.prev") == "ctrl+alt+p"
+        assert keybinding_effective_keys(state, "app.sessions.toggle") == "ctrl+b"
+        assert keybinding_effective_keys(state, "app.transcript.top") == "ctrl+home"
+        assert keybinding_effective_keys(state, "app.no.such.action") == ""
+        let alt_e = tui.KeyEvent { code: 'e', mods: terminal.MOD_ALT, kind: terminal.KEY_PRESS }
+        assert keybinding_match(state, "app.tools.expand", alt_e)
+        let ctrl_o = tui.KeyEvent { code: 'o', mods: terminal.MOD_CTRL, kind: terminal.KEY_PRESS }
+        assert !keybinding_match(state, "app.tools.expand", ctrl_o)
+        let cap = tui.KeyEvent { code: 'p', mods: terminal.MOD_CTRL | terminal.MOD_ALT, kind: terminal.KEY_PRESS }
+        assert keybinding_match(state, "app.history.prev", cap)
+        let ctrl_p = tui.KeyEvent { code: 'p', mods: terminal.MOD_CTRL, kind: terminal.KEY_PRESS }
+        assert !keybinding_match(state, "app.history.prev", ctrl_p)
+        assert keybinding_label(keybinding_effective_keys(state, "app.tools.expand")) == "Alt+E"
+        assert keybinding_label(keybinding_effective_keys(state, "app.sessions.toggle")) == "Ctrl+B"
+        assert keybinding_label("escape") == "Esc"
+        assert keybinding_label("ctrl+pageup") == "Ctrl+PgUp"
+        assert keybinding_label("ctrl+home") == "Ctrl+Home"
+    }
+}
+
+test "ctrl+home jumps to the earliest transcript row and ctrl+end follows the tail" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Live } {
+        let prompt_ch = std.sync.Channel.new<TuiInput>(8)
+        let sink = prompt_ch.sink()
+        let state = ComposerState.with_config(rainbowblood.Config.default(), "")
+        let home = terminal.Event.Key { code: terminal.KEY_HOME, mods: terminal.MOD_CTRL, kind: terminal.KEY_PRESS, key: terminal.KEY_HOME, us_key: Option<u32>.None }
+        let end = terminal.Event.Key { code: terminal.KEY_END, mods: terminal.MOD_CTRL, kind: terminal.KEY_PRESS, key: terminal.KEY_END, us_key: Option<u32>.None }
+        let _ = composer_on_key(mut state, home, sink)
+        assert state.scroll_from_bottom == std.u64.MAX
+        let _ = composer_on_key(mut state, end, sink)
+        assert state.scroll_from_bottom == 0u64
+        std.sync.Channel.release(move prompt_ch)
+        std.sync.Sink.release(move sink)
+    }
+}
+
+
+test "queue_pop_front returns the oldest queued prompt and keeps the rest" {
+    let q: Vec<str> = ["first", "second", "third"]
+    let (front, rest) = queue_pop_front(q.clone())
+    let .Some(value) = front else {
+        assert false
+        return
+    }
+    assert value == "first"
+    assert rest.len() == 2u64
+    assert rest[0] == "second"
+    assert rest[1] == "third"
+    let (empty_front, empty_rest) = queue_pop_front([])
+    assert empty_front is .None
+    assert empty_rest.len() == 0u64
+}
+
+test "submits while busy are held in the editable queue and dequeue restores the last one" {
+    provide { terminal.TermWakeCtlSys, terminal.TermWakeSys, std.os.Libc, std.sys.Clock.Live, std.sys.MemFs, std.sys.Env.Test } {
+        let prompt_ch = std.sync.Channel.new<TuiInput>(4)
+        let sink = prompt_ch.sink()
+        let state = ComposerState.new()
+        let h = terminal.Event.Key { code: 'h', mods: 0u8, kind: terminal.KEY_PRESS, key: 'h', us_key: Option<u32>.None }
+        let i = terminal.Event.Key { code: 'i', mods: 0u8, kind: terminal.KEY_PRESS, key: 'i', us_key: Option<u32>.None }
+        let enter = terminal.Event.Key { code: terminal.KEY_ENTER, mods: 0u8, kind: terminal.KEY_PRESS, key: '\n', us_key: Option<u32>.None }
+        let _ = composer_on_key(mut state, h, sink)
+        let _ = composer_on_key(mut state, i, sink)
+        let _ = composer_on_key(mut state, enter, sink)
+        // The idle submit went straight to the producer channel.
+        assert state.busy
+        assert state.queued_texts.len() == 0u64
+        assert state.queued_prompts == 1u64
+        let sent: Option<str> = match prompt_ch.try_recv() {
+            .Ok(TuiInput.Prompt { text }) => .Some(text),
+            .Ok(_) => .None,
+            .Err(_) => .None,
+        }
+        let .Some(one) = sent else {
+            assert false
+            return
+        }
+        assert one == "hi"
+        // A second submit while the first turn runs is held, not sent.
+        let s = terminal.Event.Key { code: 's', mods: 0u8, kind: terminal.KEY_PRESS, key: 's', us_key: Option<u32>.None }
+        let e = terminal.Event.Key { code: 'e', mods: 0u8, kind: terminal.KEY_PRESS, key: 'e', us_key: Option<u32>.None }
+        let _ = composer_on_key(mut state, s, sink)
+        let _ = composer_on_key(mut state, e, sink)
+        let _ = composer_on_key(mut state, enter, sink)
+        assert state.queued_texts.len() == 1u64
+        assert state.queued_texts[0] == "se"
+        assert state.queued_prompts == 2u64
+        // The channel still only has the first prompt.
+        let extra: Option<str> = match prompt_ch.try_recv() {
+            .Ok(TuiInput.Prompt { text }) => .Some(text),
+            .Ok(_) => .None,
+            .Err(_) => .None,
+        }
+        assert extra is .None
+        // Alt+Up restores the held prompt to the composer for editing.
+        let alt_up = terminal.Event.Key { code: terminal.KEY_UP, mods: terminal.MOD_ALT, kind: terminal.KEY_PRESS, key: terminal.KEY_UP, us_key: Option<u32>.None }
+        let _ = composer_on_key(mut state, alt_up, sink)
+        assert state.composer.text() == "se"
+        assert state.queued_texts.len() == 0u64
+        assert state.queued_prompts == 1u64
+        assert state.status_note.contains("restored")
+        std.sync.Channel.close(prompt_ch)
+        std.sync.Channel.release(move prompt_ch)
+        std.sync.Sink.release(move sink)
+    }
+}
+
+test "dequeue with an empty queue notes there is nothing to restore" {
+    provide { terminal.TermWakeCtlSys, terminal.TermWakeSys, std.os.Libc, std.sys.Clock.Live, std.sys.MemFs, std.sys.Env.Test } {
+        let prompt_ch = std.sync.Channel.new<TuiInput>(4)
+        let sink = prompt_ch.sink()
+        let state = ComposerState.new()
+        let alt_up = terminal.Event.Key { code: terminal.KEY_UP, mods: terminal.MOD_ALT, kind: terminal.KEY_PRESS, key: terminal.KEY_UP, us_key: Option<u32>.None }
+        let _ = composer_on_key(mut state, alt_up, sink)
+        assert state.status_note.contains("no queued messages")
+        std.sync.Channel.close(prompt_ch)
+        std.sync.Channel.release(move prompt_ch)
+        std.sync.Sink.release(move sink)
+    }
+}
+
+test "dequeue default keybinding is alt+up and labels as Alt+Up" {
+    provide { std.sys.Env.Test, std.sys.MemFs } {
+        let state = ComposerState.with_config(rainbowblood.Config.default(), "")
+        assert keybinding_effective_keys(state, "app.message.dequeue") == "alt+up"
+        assert keybinding_label(keybinding_effective_keys(state, "app.message.dequeue")) == "Alt+Up"
+        let alt_up = tui.KeyEvent { code: terminal.KEY_UP, mods: terminal.MOD_ALT, kind: terminal.KEY_PRESS }
+        assert keybinding_match(state, "app.message.dequeue", alt_up)
+        let plain_up = tui.KeyEvent { code: terminal.KEY_UP, mods: 0u8, kind: terminal.KEY_PRESS }
+        assert !keybinding_match(state, "app.message.dequeue", plain_up)
+    }
+}
+
+test "tab completes a slash command argument from the vocabulary" {
+    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Clock.Live } {
+        let prompt_ch = std.sync.Channel.new<TuiInput>(8)
+        let sink = prompt_ch.sink()
+        let state = ComposerState.with_config(rainbowblood.Config.default(), "")
+        state.composer.set_text("/effort hi")
+        let tab = terminal.Event.Key { code: terminal.KEY_TAB, mods: 0u8, kind: terminal.KEY_PRESS, key: terminal.KEY_TAB, us_key: Option<u32>.None }
+        assert composer_on_key(mut state, tab, sink) is .Redraw
+        assert state.composer.text() == "/effort high "
+        assert state.status_note.contains("completed /effort high")
+        std.sync.Channel.close(prompt_ch)
+        std.sync.Channel.release(move prompt_ch)
+        std.sync.Sink.release(move sink)
+    }
+}
+
+test "tab lists ambiguous slash argument candidates without a shared prefix" {
+    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Clock.Live } {
+        let prompt_ch = std.sync.Channel.new<TuiInput>(8)
+        let sink = prompt_ch.sink()
+        let state = ComposerState.with_config(rainbowblood.Config.default(), "")
+        state.composer.set_text("/effort m")
+        let tab = terminal.Event.Key { code: terminal.KEY_TAB, mods: 0u8, kind: terminal.KEY_PRESS, key: terminal.KEY_TAB, us_key: Option<u32>.None }
+        let _ = composer_on_key(mut state, tab, sink)
+        // minimal/medium/max share no prefix longer than the typed "m".
+        assert state.composer.text() == "/effort m"
+        assert state.status_note.contains("minimal")
+        assert state.status_note.contains("max")
+        std.sync.Channel.close(prompt_ch)
+        std.sync.Channel.release(move prompt_ch)
+        std.sync.Sink.release(move sink)
+    }
+}
+
+test "tab completes the model argument from the roster" {
+    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Clock.Live } {
+        let config = rainbowblood.Config {
+            models: [
+                rainbowblood.ModelProfile { id: "m1", context_window: 8192u64, max_output_tokens: 1024u64, local: true },
+                rainbowblood.ModelProfile { id: "m2", context_window: 8192u64, max_output_tokens: 1024u64, local: true },
+            ],
+            ..rainbowblood.Config.default()
+        }
+        let prompt_ch = std.sync.Channel.new<TuiInput>(8)
+        let sink = prompt_ch.sink()
+        let state = ComposerState.with_config(config, "")
+        state.composer.set_text("/model ne")
+        let tab = terminal.Event.Key { code: terminal.KEY_TAB, mods: 0u8, kind: terminal.KEY_PRESS, key: terminal.KEY_TAB, us_key: Option<u32>.None }
+        let _ = composer_on_key(mut state, tab, sink)
+        assert state.composer.text() == "/model next "
+        std.sync.Channel.close(prompt_ch)
+        std.sync.Channel.release(move prompt_ch)
+        std.sync.Sink.release(move sink)
+    }
+}
+
+test "tab leaves the draft untouched when slash argument has no candidate" {
+    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Clock.Live } {
+        let prompt_ch = std.sync.Channel.new<TuiInput>(8)
+        let sink = prompt_ch.sink()
+        let state = ComposerState.with_config(rainbowblood.Config.default(), "")
+        state.composer.set_text("/effort zzz")
+        let tab = terminal.Event.Key { code: terminal.KEY_TAB, mods: 0u8, kind: terminal.KEY_PRESS, key: terminal.KEY_TAB, us_key: Option<u32>.None }
+        let _ = composer_on_key(mut state, tab, sink)
+        assert state.composer.text() == "/effort zzz"
+        std.sync.Channel.close(prompt_ch)
+        std.sync.Channel.release(move prompt_ch)
+        std.sync.Sink.release(move sink)
+    }
+}
+
+test "welcome tips pick deterministically and format effective keybindings" {
+    provide { std.sys.Env.Test, std.sys.MemFs } {
+        let state = ComposerState.with_config(rainbowblood.Config.default(), "")
+        let a = welcome_pick_tip(state)
+        let b = welcome_pick_tip(state)
+        assert a == b
+        let out = welcome_format_tip("Press {key:app.tools.expand} on a card", state)
+        assert out.contains("Ctrl+O")
+        let config = rainbowblood.Config {
+            keybindings: [rainbowblood.KeybindingOverride { action: "app.tools.expand", keys: "alt+e" }],
+            ..rainbowblood.Config.default()
+        }
+        let state2 = ComposerState.with_config(config, "")
+        let out2 = welcome_format_tip("Press {key:app.tools.expand} on a card", state2)
+        assert out2.contains("Alt+E")
+        assert !out2.contains("Ctrl+O")
+        let out3 = welcome_format_tip("Use {key:app.unknown} now", state)
+        assert out3.contains("{key:app.unknown}")
     }
 }
 

@@ -128,6 +128,21 @@ pub fn completed_tool_card(name: str, arguments: str, ok: bool, output: str, err
     encode_flow_box(flow_tool_kind(name), flow_tool_title(name, arguments), body, ok, if checklist { "" } else { output }, error, duration)
 }
 
+/// Like `completed_tool_card` but encoding the result with a much larger
+/// display-line budget (4096) so the emitted block carries the full tool
+/// output; the TUI swaps this encoding in when the user expands a tool card
+/// (Ctrl+O) and back out on collapse.
+pub fn completed_tool_card_expanded(name: str, arguments: str, ok: bool, output: str, error: str, duration: u64, phases: Vec<TodoPhase>) -> str {
+    let checklist = name == "todo" && ok && !phases.is_empty()
+    let body = if checklist {
+        let touched = todo_touched_phases(arguments, phases.clone())
+        todo_card_lines(phases, touched)
+    } else {
+        flow_tool_body(name, arguments)
+    }
+    encode_flow_box_with_limit(flow_tool_kind(name), flow_tool_title(name, arguments), body, ok, if checklist { "" } else { output }, error, duration, 4096u64)
+}
+
 /// Resume recap shown in the status line after a session resume: message and
 /// turn counts plus a short excerpt of the last user prompt (OMP recap parity).
 pub fn render_resume_recap(conversation: Conversation) -> str {

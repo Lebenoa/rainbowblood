@@ -50,7 +50,8 @@ priv fn flow_clip_line(text: str, max_bytes: u64) -> str {
 
 /// Encodes one tool/edit result block into marker rows. `kind` is `"tool"` or
 /// `"edit"`; `body_lines` are the call's input preview lines; `output`/`error`
-/// are already the tool result payload and are bounded to eight display lines.
+/// are already the tool result payload and are bounded to eight display lines
+/// (use `encode_flow_box_with_limit` for a caller-chosen budget).
 pub fn encode_flow_box(
     kind: str,
     title: str,
@@ -59,6 +60,23 @@ pub fn encode_flow_box(
     output: str,
     error: str,
     duration_ms: u64
+) -> str {
+    encode_flow_box_with_limit(kind, title, body_lines, ok, output, error, duration_ms, 8u64)
+}
+
+/// Same as `encode_flow_box` with a caller-chosen cap on the output section's
+/// display lines. The renderer (`expand_flow_boxes`) imposes no further limit,
+/// so a large `out_limit` yields the full result verbatim -- the TUI's Ctrl+O
+/// tool-card expand relies on this to recover output the 8-line preview cut.
+pub fn encode_flow_box_with_limit(
+    kind: str,
+    title: str,
+    body_lines: Vec<str>,
+    ok: bool,
+    output: str,
+    error: str,
+    duration_ms: u64,
+    out_limit: u64
 ) -> str {
     let out = std.text.with_capacity(256u64)
     out.push(flow_marker_row("open", "${flow_clean_field(kind)}|${flow_clean_field(title)}"))
@@ -82,6 +100,7 @@ pub fn encode_flow_box(
     let trimmed = clean.trim()
     let lines = std.text.split(trimmed.clone(), "\n")
     let limit = 8u64
+    let limit = out_limit
     let i = 0u64
     while i < lines.len() && i < limit {
         out.push(flow_marker_row("out", flow_clip_line(lines[i].clone(), 240u64)))

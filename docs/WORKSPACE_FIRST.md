@@ -1,6 +1,6 @@
 # Workspace-first task dispatch — spec for the bloodpi fork
 
-> Result of a read-only mapping of `neron82/bloodpi` (clone at `/mnt/saori/Projects/bloodpi`, v0.2.0, Blood toolchain 0.0.24, 155 `.blood` files, single native binary).
+> Result of a read-only mapping of `neron82/bloodpi` (clone at `/mnt/saori/Projects/rainbowblood`, v0.2.0, Blood toolchain 0.0.24, 155 `.blood` files, single native binary).
 > Date: 2026-12-30.
 
 ## 1. Goal
