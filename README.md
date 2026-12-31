@@ -1,15 +1,15 @@
 <p align="center">
-  <img src="assets/rainbowblood-banner.png" alt="Bloodpi — Crimson terminal launch banner" width="100%">
+  <img src="assets/rainbowblood-banner.png" alt="rainbowblood — Crimson terminal launch banner" width="100%">
 </p>
 
-# Bloodpi
+# rainbowblood
 
 > **Blood work** for your coding agent: a fast, local-first agent harness rewritten in Blood — same practical workflows as Oh My Pi (OMP), with a much smaller body count and a stronger pulse.
 
-Bloodpi is a behavioral-parity rewrite of OMP in the Blood language. It ships as one native binary, keeps its configuration and sessions under `~/.rainbowblood/`, and preserves OMP's everyday CLI, TUI, session, provider, profile, tool and agent workflows while cutting startup, memory and turn latency. The name is a bloodline joke: it is OMP's circulatory system, rebuilt with thinner blood and faster clotting.
+rainbowblood is a behavioral-parity rewrite of OMP in the Blood language. It ships as one native binary, keeps its configuration and sessions under `~/.rainbowblood/`, and preserves OMP's everyday CLI, TUI, session, provider, profile, tool and agent workflows while cutting startup, memory and turn latency.
 
 Reference implementation: **OMP v19.8.12** (`omp/19.8.12`).
-Current package: **Bloodpi 0.2.0**.
+Current package: **rainbowblood 0.2.0**.
 
 ## Blood ritual: build and run
 
@@ -48,7 +48,7 @@ The binary is intentionally ignored by git; build it after cloning (`blood build
 
 Measured on Linux x64 against OMP `omp/19.8.12`, clean environment, warm cache, deterministic local OpenAI-compatible SSE stub (no real inference or network). Medians; full methodology, raw samples and caveats in `docs/PERFORMANCE.md` and `benchmarks/results.json`.
 
-| Benchmark | OMP | Bloodpi | Bloodpi advantage |
+| Benchmark | OMP | rainbowblood | rainbowblood advantage |
 |---|---:|---:|---:|
 | Process startup (`--version`) | 21.04 ms | 2.56 ms | **8.2× faster** |
 | TUI launch → composer ready (PTY) | 1132.75 ms | 5.36 ms | **211× faster** |
@@ -62,7 +62,7 @@ Measured on Linux x64 against OMP `omp/19.8.12`, clean environment, warm cache, 
 | Source lines | 2,336,885 | 108,232 | **21.6× fewer** |
 | Source files | 6,154 | 136 | **45.2× fewer** |
 
-Bloodpi source: 106,630 `.blood` lines + 1,602 lines of Python DAP broker (`debug_broker.py`), excluding `benchmarks/`, `docs/`, cache and `__pycache__`. OMP source counts `packages/` + `crates/` source files, excluding `node_modules`/`target`/`dist`/`build`/`vendor`/`tests`/`fixtures`.
+rainbowblood source: 106,630 `.blood` lines + 1,602 lines of Python DAP broker (`debug_broker.py`), excluding `benchmarks/`, `docs/`, cache and `__pycache__`. OMP source counts `packages/` + `crates/` source files, excluding `node_modules`/`target`/`dist`/`build`/`vendor`/`tests`/`fixtures`.
 
 Reproduce it yourself (requires OMP installed separately for comparison):
 
@@ -128,12 +128,12 @@ Full reference: `docs/CONFIGURATION_ARCHITECTURE.md`, `docs/CONFIGURATION_REFERE
 
 ## Pumping through the veins: the TUI
 
-The default `./rainbowblood` launch opens a responsive interactive TUI with OMP's information flow and Bloodpi's visual identity:
+The default `./rainbowblood` launch opens a responsive interactive TUI with OMP's information flow and rainbowblood's visual identity:
 
 - **Header**: brand, active model, provider, reasoning effort (when set), active profile, turn number, and KV-fill gauge with cache percentage.
 - **Composer**: focused blinking hardware cursor that follows caret-only moves (arrow/Home/End/word/vertical) immediately, multiline drafting with upward expansion/wrapping, `Enter` submit, `Shift+Enter`/`Alt+Enter`/`Ctrl+J` newline, prompt history (`Up`/`Down` from an empty draft, including multiline recalls, `Ctrl+P`/`Ctrl+N`, `Ctrl+R` search), `Tab` UNIX-style file/folder path completion (`src/ma` → `src/main.blood`, `~/Doc` → `~/Documents/`, `/etc/ho` → `/etc/hostname`; ambiguous prefixes extend to the longest common prefix and list candidates) plus `@path` mention completion, slash completion and slash-argument completion (Tab completes a command's argument vocabulary: model/provider/effort levels, session and task verbs), `Ctrl+B` session list, paste chips (`📄 #N`) preserving full text, kill-ring chords. Drag across draft text to select and copy via OSC 52; Ctrl+Shift+C copies again.
 - **Turn control & follow-ups**: prompts have separate queued, injected and processing states. `Esc` during a running turn aborts it promptly — the partial reply is kept, the UI returns to ready, and the next prompt works; it does not cancel later queued instructions. Prompts submitted while the agent is busy are queued, then injected into the live conversation as part of the next request once the current tool batch settles, unless there is no further request or a queued control takes precedence. `Ctrl+C` quits: one press on an empty idle composer; otherwise the first press clears the draft and arms a second press.
-- **Restart**: interactive launches remember the last journal per working directory. A configured journal from another workspace is left alone; Bloodpi opens the local session or starts a new one. Explicit resume and headless requests still enforce workspace ownership. The live composer draft mirrors to a `.draft` sidecar beside the session journal, so resuming (Ctrl+B or /sessions) restores a half-written prompt.
+- **Restart**: interactive launches remember the last journal per working directory. A configured journal from another workspace is left alone; rainbowblood opens the local session or starts a new one. Explicit resume and headless requests still enforce workspace ownership. The live composer draft mirrors to a `.draft` sidecar beside the session journal, so resuming (Ctrl+B or /sessions) restores a half-written prompt.
 - **Subagents**: open `/tasks` and press Enter to inspect a child transcript without switching sessions. Press `r` to refresh, Esc to return, or `q` to close. Use `/tasks cancel ID` to stop a running background task. Saved child journals remain available after `wait`.
 - **Session list**: `Ctrl+B` (or `/sidebar`) toggles a left-hand list of saved sessions beside the transcript, and `/sessions` opens the saved-session picker. The current session is marked `●` and highlighted; `↑`/`↓` move the selection, `Enter` resumes it, a click selects a row and a second click resumes it, `Esc` closes the list. `Delete` then `y` removes the selected journal, but only when it is inactive and has no unsettled background tasks. Narrow terminals (< 72 cols) keep the list hidden so the transcript stays legible.
 - **Transcript**: wrapped rows, visible-tail windowing, live streaming that reveals assistant text line-at-a-time as it arrives (word-boundary flushes keep long single-line paragraphs flowing), OMP-style role-based model-output coloring kept crimson (headings by depth, strong/emphasis crimson-rose, inline code green, fenced code blue with keyword/string/number/function/type/comment syntax hues, links blue, bullets crimson, diff rows green/red, thinking blocks following the reasoning-effort ink ladder, tool cards on pending/success/error surfaces), `PgUp`/`PgDn`/`Ctrl+Home`/`Ctrl+End` and mouse-wheel scrolling, mouse drag selection with OSC 52 auto-copy.
@@ -170,7 +170,7 @@ See [docs/RELIABILITY.md](docs/RELIABILITY.md) for the current recovery, cache-a
 
 ## Cold-blooded deviations: local-first scope
 
-Bloodpi deliberately refuses or omits some OMP surfaces rather than faking them:
+rainbowblood deliberately refuses or omits some OMP surfaces rather than faking them:
 
 - **Providers**: OpenAI-compatible local/cloud kinds and the OpenAI Codex Responses wire (`openai_codex`, OAuth credential JSON with automatic token refresh) are supported; Anthropic and Google wire protocols are explicitly refused before requests are built. No encrypted SQLite/account-pool credential store.
 - **Web search**: keyless SearXNG or Hacker News Algolia only; cloud/grounded providers refused.
@@ -208,7 +208,7 @@ rainbowblood/
 ├── config-examples/        # minimal-local + advanced-local examples, prompts/, instructions/
 ├── assets/                 # README banner image
 ├── docs/                   # parity matrices, configuration guides, reports, verification
-├── benchmarks/             # benchmark.py + results.json (OMP vs Bloodpi measurements)
+├── benchmarks/             # benchmark.py + results.json (OMP vs rainbowblood measurements)
 ├── LICENSE                 # MITNC-1.0 (MIT + NO CLAUDE)
 └── tests/acceptance/       # CLI/PTY acceptance harnesses + parity integrity checker
 ```
@@ -221,6 +221,6 @@ Released under the **MIT + NO CLAUDE License (MITNC-1.0)** — free to use, modi
 
 ## Blood donors: acknowledgements
 
-Bloodpi stands on OMP's shoulders — its workflows, tools, session model and local-first lessons — and rejects OMP's configuration sprawl, YAML proliferation and accumulated bloat. The rewrite is a bloodline, not a transplant: same circulation, thinner blood, stronger heartbeat.
+rainbowblood stands on OMP's shoulders — its workflows, tools, session model and local-first lessons — and rejects OMP's configuration sprawl, YAML proliferation and accumulated bloat. The rewrite is a bloodline, not a transplant: same circulation, thinner blood, stronger heartbeat.
 
 *Blood work. Blood test. Blood ritual. Blood is thicker than YAML.*

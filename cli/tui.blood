@@ -1652,7 +1652,7 @@ priv fn draw_welcome(state: ComposerState, mut v: tui.View<TuiMsg>) {
         if wide {
             let bag = [
                 r#"    _[]_                            "#,
-                r#"  .'--+-'.   b l o o d p i         "#,
+                r#"  .'--+-'.   rainbowblood          "#,
                 r#"  |  O-  |                          "#,
                 r#"  |~~~~~~|          /\              "#,
                 r#"  |######|      /\ /  \    /\       "#,
