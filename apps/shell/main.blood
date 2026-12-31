@@ -388,11 +388,17 @@ pub fn draw(s: shell.Chat, mut v: ui.View<shell.Msg>) {
 fn draw_row(mut v: ui.View<shell.Msg>, i: u64, row: shell.Row) {
     let t = ui.Theme.dark()
     let small = v.style(ui.Style { font: ui.Font.sized(11.0, ui.FACE_REGULAR), color: .Some(t.muted) })
+    let user = v.style(ui.Style { color: .Some(t.accent) })
+    let error = v.style(ui.Style { color: .Some(ui.Color.from_rgb(0xf87171u32, 1.0)) })
     let style = match row.kind {
-        ROW_USER => v.style(ui.Style { color: .Some(t.accent) })
-        ROW_ERROR => v.style(ui.Style { color: .Some(t.accent) })
+        ROW_USER => user
+        ROW_ERROR => error
         ROW_TURN | ROW_TOOL | ROW_TOOL_RESULT | ROW_STATUS | ROW_REASONING => small
         _ => ui.StyleId.none()
+    }
+    if row.kind == ROW_TURN {
+        let div_st = v.style(ui.Style { bg: .Some(t.subtle) })
+        v.rect("div_${i}", ui.Box { w: .Fill, h: ui.Sizing.Fixed { pt: 1.0 }, style: div_st })
     }
     let label = if row.kind == ROW_USER { "❯ ${row.text}" } else { row.text }
     v.text("r${i}", label, style)
