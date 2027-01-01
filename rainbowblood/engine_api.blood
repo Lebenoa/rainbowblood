@@ -460,6 +460,39 @@ priv fn engine_turn(
 }
 
 
+/// Resolve a fallback entry into a concrete model reference. Role selectors
+/// (@role, pi/role, * and custom model_roles ids) resolve through the role
+/// routing; a "provider/*" tail picks the provider's first roster model;
+/// anything else passes through as a literal model reference. .None means the
+/// entry names nothing resolvable and should be skipped by the caller.
+priv fn engine_fallback_resolve(config: Config, entry: str) -> Option<str> {
+    let trimmed = entry.trim().clone()
+    if trimmed.is_empty() {
+        return .None
+    }
+    let custom = Config.custom_role_ids(config.clone())
+    if parse_role_selector_with_custom(trimmed.clone(), custom) is .Some(role) {
+        let resolved = Config.resolve_role_model(config.clone(), role.clone(), .None, .None)
+        if resolved.model.is_empty() {
+            return .None
+        }
+        return .Some(resolved.model.clone())
+    }
+    if trimmed.ends_with("/*") {
+        let provider_ref = trimmed[0..trimmed.len() - 2u64].clone()
+        let i = 0u64
+        while i < config.models.len() {
+            let model = config.models[i].clone()
+            if model.provider is .Some(p) && p == provider_ref {
+                return .Some(model.id.clone())
+            }
+            i += 1u64
+        }
+        return .None
+    }
+    .Some(trimmed)
+}
+
 priv fn engine_turn_with_fallback(
     mut conversation: Conversation,
     mut run: RunConfig,
@@ -489,13 +522,18 @@ priv fn engine_turn_with_fallback(
         }
         let next_ref = config.fallback_models[fallback_index].clone()
         fallback_index += 1u64
-        config = Config.select_model(config.clone(), next_ref.clone())
+        let target = engine_fallback_resolve(config.clone(), next_ref.clone())
+        if target is .None {
+            continue()
+        }
+        let target_name = target.unwrap_or("")
+        config = Config.select_model(config.clone(), target_name.clone())
         api_key = runtime_api_key(config.clone())
         run = config.run_config()
         run.plan_mode = plan_mode
         conversation.max_turns = run.max_turns
         let _ = engine_reconcile_prefix_identity(mut prefix_monitor, mut seen_model, mut seen_provider, config.clone())
-        engine_event(event_sink, Event.Status { text: "falling back to provider ${engine_provider_label(config.clone())} / model ${next_ref.clone()}" })
+        engine_event(event_sink, Event.Status { text: "falling back to provider ${engine_provider_label(config.clone())} / model ${target_name.clone()}" })
     }
 }
 

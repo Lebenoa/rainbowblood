@@ -155,6 +155,36 @@ fn desktop_config_path() -> str needs { std.sys.Env } {
     }
 }
 
+/// The role browser rows for the settings modal, built from the loaded
+/// config: the canonical chat roles, then the kind roles, then any custom
+/// role ids declared by config model_roles that are not built-in ids. Each
+/// row carries the role's effective tag (or the role id when untagged), the
+/// theme color label, and the resolved model (empty when the role has no
+/// profile assignment).
+pub fn role_rows_from(config: rainbowblood.Config) -> Vec<shell.RoleRow> {
+    let rows: Vec<shell.RoleRow> = []
+    let custom = rainbowblood.Config.custom_role_ids(config.clone())
+    for role in rainbowblood.model_roles() {
+        let info = config.role_info(role.clone())
+        let resolved = config.resolve_role_model(role.clone(), .None, .None)
+        rows.push(shell.RoleRow { role: role.clone(), tag: info.tag.clone(), name: info.name.clone(), color: info.color.clone(), model: resolved.model.clone() })
+    }
+    for role in rainbowblood.model_kind_roles() {
+        let info = config.role_info(role.clone())
+        let resolved = config.resolve_role_model(role.clone(), .None, .None)
+        rows.push(shell.RoleRow { role: role.clone(), tag: info.tag.clone(), name: info.name.clone(), color: info.color.clone(), model: resolved.model.clone() })
+    }
+    for role in custom {
+        if rainbowblood.is_model_role(role.clone()) || rainbowblood.is_model_kind_role(role.clone()) {
+            continue()
+        }
+        let info = config.role_info(role.clone())
+        let resolved = config.resolve_role_model(role.clone(), .None, .None)
+        rows.push(shell.RoleRow { role: role.clone(), tag: info.tag.clone(), name: info.name.clone(), color: info.color.clone(), model: resolved.model.clone() })
+    }
+    rows
+}
+
 /// Boot the engine and run the window in-process, exactly like the serve
 /// bridge: same channels, same SessionStart handshake, ui.run driving the
 /// shared shell. The on closure wraps shell.on only where the host needs its
@@ -178,7 +208,11 @@ fn run_desktop(config_path: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.
             true
         }
         let _ = command_sink.try_send(rainbowblood.EngineCommand.SessionStart { config_path: config_path.clone(), prompt: "", model_override: .None, provider_override: .None, overrides: rainbowblood.LaunchOverrides.empty() })
-        let state = shell.Chat { session_path: config_path.clone(), key_status: desktop.key_status_text(key_env.clone()) }
+        let loaded_config = match rainbowblood.load_layered_config(config_path.clone()) {
+            .Ok(layered) => layered.effective.clone(),
+            .Err(error) => { let _ = rainbowblood.ConfigLayerError.message(error); rainbowblood.Config.default() },
+        }
+        let state = shell.Chat { session_path: config_path.clone(), key_status: desktop.key_status_text(key_env.clone()), roles: desktop.role_rows_from(loaded_config) }
         let code = ui.run("rainbowblood", 960.0, 640.0, move state, shell.draw, |mut s: shell.Chat, move msg: shell.Msg, move cmds: ui.Cmds<shell.Msg>| -> ui.Cmds<shell.Msg> {
             match move msg {
                 shell.Msg.Quit => { cmds.quit(); return move cmds }
@@ -322,4 +356,39 @@ test "desktop pump drains engine events into the shared model" {
     std.sync.Sink.release(move event_sink)
     std.sync.Channel.release(move command_ch)
     std.sync.Channel.release(move events_ch)
+}
+test "desktop role rows follow config role metadata and routing" {
+    let config = rainbowblood.Config {
+        models: [
+            rainbowblood.ModelProfile { id: "fast-model", context_window: 8192u64, max_output_tokens: 1024u64, local: false, provider: .Some("openai") },
+        ],
+        task_profiles: [
+            rainbowblood.TaskProfile { name: "smol", model: .Some("fast-model") },
+        ],
+        model_roles: [
+            rainbowblood.ModelRoleOverride { role: "coder", tag: "C", name: "Coder", color: "accent", hidden: false },
+        ],
+        ..rainbowblood.Config.default()
+    }
+    let rows = desktop.role_rows_from(config)
+    // chat roles come first, then kind roles, then the custom id
+    assert rows.len() >= 13u64
+    let first = rows[0].clone()
+    assert first.role == "default"
+    assert first.tag == "DEFAULT"
+    let smol = rows[1].clone()
+    assert smol.role == "smol"
+    assert smol.model == "fast-model"
+    // the custom coder id appears after the built-in chat and kind roles
+    let found_coder: bool = false
+    let i = 0u64
+    while i < rows.len() {
+        if rows[i].role == "coder" {
+            found_coder = true
+            assert rows[i].tag == "C"
+            assert rows[i].color == "accent"
+        }
+        i += 1u64
+    }
+    assert found_coder
 }

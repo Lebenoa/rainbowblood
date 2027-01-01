@@ -64,6 +64,8 @@ pub struct Row { pub kind: u8 = 0, pub text: str = "" }
 
 pub struct SessionInfo { pub id: str = "", pub title: str = "" }
 
+pub struct RoleRow { pub role: str = "", pub tag: str = "", pub name: str = "", pub color: str = "", pub model: str = "" }
+
 pub struct Chat {
     pub composer: ui.TextField = ui.TextField {}
     pub busy: bool = false
@@ -83,6 +85,7 @@ pub struct Chat {
     pub spin: u64 = 0
     pub model: str = ""
     pub provider: str = ""
+    pub roles: Vec<shell.RoleRow> = []
 }
 
 /// One message enum shared by every host: hosts simply never send the
@@ -376,6 +379,23 @@ pub fn draw(s: shell.Chat, mut v: ui.View<shell.Msg>) {
                     let note_st = v.style(ui.Style { font: ui.Font.sized(10.5, ui.FACE_REGULAR), color: .Some(t.muted) })
                     v.text("key_note", "Stored in ~/.rainbowblood/keys.json · the env var wins over the store.", note_st)
                     v.rect("card_div3", ui.Box { w: .Fill, h: ui.Sizing.Fixed { pt: 1.0 }, style: divider_st })
+                    v.text("roles_label", "MODEL ROLES", label_st)
+                    v.scroll("roles_list", ui.Box { w: .Fill, h: ui.Sizing.Fixed { pt: 132.0 }, gap: 2.0 }) { mut v =>
+                        if s.roles.len() == 0u64 {
+                            let none_st = v.style(ui.Style { font: ui.Font.sized(10.5, ui.FACE_REGULAR), color: .Some(t.muted) })
+                            v.text("roles_none", "no roles loaded", none_st)
+                        }
+                        let ri = 0u64
+                        while ri < s.roles.len() {
+                            let row = s.roles[ri].clone()
+                            let chip_text = if row.tag.is_empty() { row.role.clone() } else { row.tag.clone() }
+                            let chip_color = if row.color == "accent" { t.accent } else { t.muted }
+                            let chip_st = v.style(ui.Style { font: ui.Font.sized(10.5, ui.FACE_MEDIUM), color: .Some(chip_color) })
+                            let model_text = if row.model.is_empty() { "(disabled)" } else { shell.clip(row.model.clone(), 22) }
+                            v.text("role_row_${ri}", "${chip_text} · @${row.role} · ${model_text}", chip_st)
+                            ri += 1u64
+                        }
+                    }
                     v.row("card_actions", ui.Box { gap: 8.0, justify: ui.Justify.End }) { mut v =>
                         v.button("close", "Close", shell.Msg.SettingsToggle)
                     }

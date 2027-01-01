@@ -148,6 +148,15 @@ pub struct Config {
     /// Fallback model references (optionally "provider/model") tried in order
     /// when the active provider's retries are exhausted or overflow caps out.
     pub fallback_models: Vec<str> = []
+    /// Custom role display overrides and brand-new role ids (the modelTags
+    /// analog). An entry can restyle a built-in role or declare a new role
+    /// id; pair the id with a task profile of the same name to assign it a
+    /// model and it becomes a usable role selector (@<id>).
+    pub model_roles: Vec<ModelRoleOverride> = []
+    /// Explicit model-cycle order (the cycleOrder analog): the roles cycled
+    /// when the user steps forward through the model picker. Empty uses the
+    /// reference default (smol, default, slow).
+    pub model_cycle: Vec<str> = []
 }
 
 /// A user keybinding override: a TUI action id mapped to one chord (for
@@ -158,6 +167,20 @@ pub struct Config {
 pub struct KeybindingOverride {
     pub action: str
     pub keys: str
+}
+
+/// A custom role override (the modelTags analog): restyle a built-in role or
+/// declare a new role id. Empty tag/name/color keep the built-in values;
+/// hidden always applies. Role ids pair with task profiles: a task_profiles
+/// entry whose name matches a role id assigns that role its model.
+@derive(std.Json, std.Eq, std.Show)
+@std.Json(deny_unknown_fields: true)
+pub struct ModelRoleOverride {
+    pub role: str
+    @std.Json(omit_empty: true) pub tag: str = ""
+    @std.Json(omit_empty: true) pub name: str = ""
+    @std.Json(omit_empty: true) pub color: str = ""
+    pub hidden: bool = false
 }
 
 /// Build the staged timeout policy from the flat Config fields.
@@ -622,8 +645,64 @@ pub fn Config.reconcile_active_model(move config: Config, reference: str) -> Con
 /// through it.
 pub fn Config.select_model(move config: Config, model_id: str) -> Config {
     let wanted = model_id.trim().clone()
-    config.model = wanted.clone()
-    Config.reconcile_active_model(config, wanted)
+    if wanted.is_empty() {
+        return config
+    }
+    match parse_role_selector_with_custom(wanted.clone(), Config.custom_role_ids(config.clone())) {
+        .Some(role) => {
+            let resolved = Config.resolve_role_model(config.clone(), role.clone(), .None, .None)
+            if resolved.model.is_empty() {
+                // The role names no profile with a model (and no default fallback
+                // either): leave the config unchanged so the selector never
+                // reaches the wire as a literal @role.
+                return config
+            }
+            let picked = resolved.model.clone()
+            config.model = picked.clone()
+            Config.reconcile_active_model(config, picked)
+        },
+        .None => {
+            // Any @role / pi/role / *-shaped reference names a selector, not a
+            // literal model id: when it resolves to no known role (and no custom
+            // id), leave the config unchanged so the selector never reaches the
+            // wire verbatim.
+            if wanted.starts_with("@") || wanted.starts_with("pi/") || wanted == "*" {
+                return config
+            }
+            config.model = wanted.clone()
+            Config.reconcile_active_model(config, wanted)
+        },
+    }
+}
+
+/// The role ids declared by model_roles overrides: custom roles a selector
+/// can name on top of the built-in role set.
+pub fn Config.custom_role_ids(config: Config) -> Vec<str> {
+    let ids: Vec<str> = []
+    for entry in config.model_roles {
+        if entry.role.is_empty() {
+            continue()
+        }
+        if !ids.contains(entry.role.clone()) {
+            ids.push(entry.role.clone())
+        }
+    }
+    ids
+}
+
+/// Effective display metadata for a role: the built-in info table with any
+/// model_roles override applied (tags, names, colors, hidden, section).
+pub fn Config.role_info(config: Config, role: str) -> ModelRoleInfo {
+    model_role_info_overridden(role.clone(), config.model_roles.clone())
+}
+
+/// The effective model-cycle order: the configured model_cycle when
+/// non-empty, else the reference default (smol, default, slow).
+pub fn Config.model_cycle_effective(config: Config) -> Vec<str> {
+    if config.model_cycle.len() > 0u64 {
+        return config.model_cycle.clone()
+    }
+    model_cycle_default()
 }
 
 /// Carry a model switch's limits through a raw JSON patch merge (profiles and
@@ -2797,6 +2876,45 @@ test "fallback models round-trip through JSON and select_model walks them" {
         assert on_c.context_window == 32768u64
         assert on_c.max_tokens == 4096u64
     }
+}
+
+test "model role overrides restyle info and @role selectors assign the model" {
+    let config = Config {
+        providers: [ProviderProfile { id: "openai", kind: ProviderKind.OpenAiCompatible, base_url: "https://a.example/v1" }],
+        models: [ModelProfile { id: "fast-model", context_window: 8192u64, max_output_tokens: 1024u64, local: false, provider: .Some("openai") }],
+        task_profiles: [TaskProfile { name: "smol", model: .Some("fast-model") }],
+        model_roles: [ModelRoleOverride { role: "smol", tag: "S", name: "Sprite", color: "accent", hidden: false }],
+        model_cycle: ["smol", "default", "slow"],
+        ..Config.default()
+    }
+    let info = Config.role_info(config.clone(), "smol")
+    assert info.tag == "S"
+    assert info.name == "Sprite"
+    assert info.color == "accent"
+    assert !info.hidden
+    let ghost = Config.role_info(config.clone(), "ghost")
+    assert ghost.name == "ghost"
+    // custom role id is selectable
+    assert Config.custom_role_ids(config.clone()).len() == 1u64
+    assert Config.custom_role_ids(config.clone())[0] == "smol"
+    // @role selector resolves to the assigned model; provider and limits follow
+    let via_role = Config.select_model(config.clone(), "@smol")
+    assert via_role.model == "fast-model"
+    assert via_role.active_provider == "openai"
+    assert via_role.context_window == 8192u64
+    assert via_role.max_tokens == 1024u64
+    // a bare id is a plain model reference, not a role selector
+    let plain = Config.select_model(config.clone(), "something-else")
+    assert plain.model == "something-else"
+    // unknown @role leaves the config unchanged
+    let unassigned = Config.select_model(config.clone(), "@nobody")
+    assert unassigned.model == ""
+    assert unassigned.active_provider == ""
+    // cycle: configured wins, default otherwise
+    assert Config.model_cycle_effective(config.clone()).len() == 3u64
+    assert Config.model_cycle_effective(config.clone())[0] == "smol"
+    let defaulted = Config { ..config }
+    assert Config.model_cycle_effective(defaulted)[1] == "default"
 }
 
 test "reconcile active provider ignores a disabled qualified route" {

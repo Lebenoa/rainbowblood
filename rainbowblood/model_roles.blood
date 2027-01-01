@@ -120,6 +120,14 @@ pub fn resolve_profile_with_roles(profiles: Vec<TaskProfile>, requested: Option<
 /// `@default`), or the legacy `pi/role` form. `.None` for anything else,
 /// including unknown role names.
 pub fn parse_role_selector(selector: str) -> Option<str> {
+    let no_custom: Vec<str> = []
+    parse_role_selector_with_custom(selector, no_custom)
+}
+
+/// parse_role_selector extended with custom role ids declared by config
+/// (model_roles overrides, the modelTags analog): a selector matching a
+/// custom id parses too. Unknown names and empty roles stay .None.
+pub fn parse_role_selector_with_custom(selector: str, custom: Vec<str>) -> Option<str> {
     let trimmed = selector.trim()
     if trimmed == "*" {
         return .Some("default")
@@ -134,10 +142,13 @@ pub fn parse_role_selector(selector: str) -> Option<str> {
         return .None
     }
     let name = role.unwrap_or("")
-    if name.is_empty() || (!is_model_role(name) && !is_model_kind_role(name)) {
+    if name.is_empty() {
         return .None
     }
-    .Some(name)
+    if is_model_role(name.clone()) || is_model_kind_role(name.clone()) || custom.contains(name.clone()) {
+        return .Some(name)
+    }
+    .None
 }
 
 /// A parsed model reference: `provider/modelId:level:speed@upstream`, or a
@@ -274,6 +285,109 @@ pub fn resolve_wire_model_id(reference: str, known_ids: Vec<str>) -> str {
     parsed.wire_model()
 }
 
+/// Display metadata for one role, ported from the reference roles table
+/// (MODEL_ROLES). section is 0 for chat roles and 1 for kind roles;
+/// accepts carries the reference acceptance band: 0 = any chat model,
+/// 1 = tiny-or-chat (tiny/memory/judge), 2 = kind-only (image/web/speech/
+/// dictation). color is a theme-key label; callers map it to their ink.
+@derive(std.Eq, std.Show)
+pub struct ModelRoleInfo {
+    pub tag: str
+    pub name: str
+    pub color: str
+    pub section: u8
+    pub hidden: bool
+    pub accepts: u8
+}
+
+/// Built-in role metadata by id (the reference roles table). Unknown ids get
+/// a neutral fallback row with the id as the name.
+pub fn model_role_info(role: str) -> ModelRoleInfo {
+    if role == "default" {
+        return ModelRoleInfo { tag: "DEFAULT", name: "Default", color: "success", section: 0u8, hidden: false, accepts: 0u8 }
+    }
+    if role == "smol" {
+        return ModelRoleInfo { tag: "SMOL", name: "Fast", color: "warning", section: 0u8, hidden: false, accepts: 0u8 }
+    }
+    if role == "fast" {
+        return ModelRoleInfo { tag: "FAST", name: "Fast", color: "warning", section: 0u8, hidden: false, accepts: 0u8 }
+    }
+    if role == "slow" {
+        return ModelRoleInfo { tag: "SLOW", name: "Thinking", color: "accent", section: 0u8, hidden: false, accepts: 0u8 }
+    }
+    if role == "vision" {
+        return ModelRoleInfo { tag: "VISION", name: "Vision", color: "error", section: 0u8, hidden: false, accepts: 0u8 }
+    }
+    if role == "plan" {
+        return ModelRoleInfo { tag: "PLAN", name: "Architect", color: "muted", section: 0u8, hidden: false, accepts: 0u8 }
+    }
+    if role == "commit" {
+        return ModelRoleInfo { tag: "COMMIT", name: "Commit", color: "dim", section: 0u8, hidden: false, accepts: 0u8 }
+    }
+    if role == "tiny" {
+        return ModelRoleInfo { tag: "TINY", name: "Tiny", color: "dim", section: 0u8, hidden: false, accepts: 1u8 }
+    }
+    if role == "memory" {
+        return ModelRoleInfo { tag: "MEMORY", name: "Memory", color: "dim", section: 0u8, hidden: false, accepts: 1u8 }
+    }
+    if role == "task" {
+        return ModelRoleInfo { tag: "TASK", name: "Subtask", color: "muted", section: 0u8, hidden: false, accepts: 0u8 }
+    }
+    if role == "advisor" {
+        return ModelRoleInfo { tag: "ADVISOR", name: "Advisor", color: "accent", section: 0u8, hidden: false, accepts: 0u8 }
+    }
+    if role == "widget" {
+        return ModelRoleInfo { tag: "WIDGET", name: "Job widgets", color: "dim", section: 0u8, hidden: false, accepts: 0u8 }
+    }
+    if role == "image" {
+        return ModelRoleInfo { tag: "IMAGE", name: "Image generation", color: "accent", section: 1u8, hidden: false, accepts: 2u8 }
+    }
+    if role == "web" {
+        return ModelRoleInfo { tag: "WEB", name: "Web search", color: "success", section: 1u8, hidden: false, accepts: 2u8 }
+    }
+    if role == "speech" {
+        return ModelRoleInfo { tag: "SPEECH", name: "Speech", color: "warning", section: 1u8, hidden: false, accepts: 2u8 }
+    }
+    if role == "dictation" {
+        return ModelRoleInfo { tag: "DICTATION", name: "Dictation", color: "warning", section: 1u8, hidden: false, accepts: 2u8 }
+    }
+    if role == "judge" {
+        return ModelRoleInfo { tag: "JUDGE", name: "Judge", color: "muted", section: 1u8, hidden: false, accepts: 1u8 }
+    }
+    ModelRoleInfo { tag: "", name: role.clone(), color: "muted", section: 0u8, hidden: false, accepts: 0u8 }
+}
+
+/// Role metadata with config overrides applied: a model_roles entry for the
+/// role replaces any non-empty tag/name/color and always sets hidden.
+pub fn model_role_info_overridden(role: str, overrides: Vec<ModelRoleOverride>) -> ModelRoleInfo {
+    let base = model_role_info(role.clone())
+    for entry in overrides {
+        if entry.role != role {
+            continue()
+        }
+        let tag = if entry.tag.is_empty() { base.tag.clone() } else { entry.tag.clone() }
+        let name = if entry.name.is_empty() { base.name.clone() } else { entry.name.clone() }
+        let color = if entry.color.is_empty() { base.color.clone() } else { entry.color.clone() }
+        return ModelRoleInfo { tag, name, color, section: base.section, hidden: entry.hidden, accepts: base.accepts }
+    }
+    base
+}
+
+/// Whether a model is acceptable for a role. The reference gates on catalog
+/// model kinds; this build's catalog carries none, so every configured model
+/// is accepted and the reference acceptance bands stay on ModelRoleInfo.
+pub fn role_accepts_model(role: str, model: view ModelProfile) -> bool {
+    let _ = model_role_info(role)
+    let _ = model
+    true
+}
+
+/// Default model-cycle order (the reference DEFAULT_CYCLE_ORDER): the roles a
+/// model cycle walks when no model_cycle is configured.
+pub fn model_cycle_default() -> Vec<str> {
+    ["smol", "default", "slow"]
+}
+
 test "role inheritance chains match the reference" {
     let smol = role_inheritance_chain("smol")
     assert smol.len() == 2u64
@@ -375,4 +489,58 @@ test "model reference parsing splits provider, qualifiers, and upstream" {
     assert resolve_wire_model_id("glm-4.7:max", known) == "glm-4.7:max"
     assert resolve_wire_model_id("glm-4.7:max", []) == "glm-4.7"
     assert resolve_wire_model_id("@smol", []) == "@smol"
+}
+test "role metadata matches the reference tags, colors and sections" {
+    let default_info = model_role_info("default")
+    assert default_info.tag == "DEFAULT"
+    assert default_info.name == "Default"
+    assert default_info.color == "success"
+    assert default_info.section == 0u8
+    assert !default_info.hidden
+    assert model_role_info("tiny").accepts == 1u8
+    assert model_role_info("judge").accepts == 1u8
+    assert model_role_info("image").section == 1u8
+    assert model_role_info("image").accepts == 2u8
+    assert model_role_info("fast").tag == "FAST"
+    assert model_role_info("unknown-role").name == "unknown-role"
+    assert model_role_info("unknown-role").color == "muted"
+}
+
+test "role metadata overrides apply from config-style overrides" {
+    let overrides: Vec<ModelRoleOverride> = [
+        ModelRoleOverride { role: "smol", tag: "S", name: "Sprite", color: "dim", hidden: false },
+        ModelRoleOverride { role: "coder", tag: "C", name: "Coder", color: "accent", hidden: false },
+    ]
+    let smol = model_role_info_overridden("smol", overrides.clone())
+    assert smol.tag == "S"
+    assert smol.name == "Sprite"
+    assert smol.color == "dim"
+    assert smol.section == 0u8
+    let coder = model_role_info_overridden("coder", overrides.clone())
+    assert coder.tag == "C"
+    assert coder.name == "Coder"
+    assert coder.color == "accent"
+    let hidden_set: Vec<ModelRoleOverride> = [ModelRoleOverride { role: "commit", tag: "", name: "", color: "", hidden: true }]
+    assert model_role_info_overridden("commit", hidden_set).hidden
+    let untouched = model_role_info_overridden("memory", overrides)
+    assert untouched.tag == "MEMORY"
+    assert untouched.name == "Memory"
+}
+
+test "custom role selectors parse alongside built-ins" {
+    assert parse_role_selector("@smol").unwrap_or("") == "smol"
+    assert parse_role_selector("@coder").is_none()
+    let custom: Vec<str> = ["coder"]
+    assert parse_role_selector_with_custom("@coder", custom.clone()).unwrap_or("") == "coder"
+    assert parse_role_selector_with_custom("pi/coder", custom.clone()).unwrap_or("") == "coder"
+    assert parse_role_selector_with_custom("*", custom.clone()).unwrap_or("") == "default"
+    assert parse_role_selector_with_custom("@bogus", custom).is_none()
+}
+
+test "the model cycle defaults to smol, default, slow" {
+    let cycle = model_cycle_default()
+    assert cycle.len() == 3u64
+    assert cycle.get_cloned(0).unwrap_or("") == "smol"
+    assert cycle.get_cloned(1).unwrap_or("") == "default"
+    assert cycle.get_cloned(2).unwrap_or("") == "slow"
 }

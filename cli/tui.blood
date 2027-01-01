@@ -2653,10 +2653,11 @@ priv fn overlay_open_agents(mut state: ComposerState) {
     overlay_open_items(mut state, PickerTarget.Agents, "Task / subagent profiles", agent_picker_items(state.config.clone()))
 }
 
-/// Effective routing rows for the /roles inspector: the concrete model
-/// knobs first, then every canonical role resolved through the profile
-/// inheritance chain with its origin, then each configured task profile.
-/// Read-only: changes go through /profile.
+/// Effective routing rows for the /roles browser: the concrete model knobs
+/// first, then the canonical chat roles, then the kind roles, then any
+/// custom role ids from config model_roles (each with its effective tag and
+/// resolved model), then each configured task profile. Enter a @role row to
+/// assign its model; the knob rows stay read-only.
 priv fn role_route_items(config: rainbowblood.Config) -> Vec<PickerItem> needs { std.sys.Env } {
     let out: Vec<PickerItem> = []
     let main_model = if config.model.is_empty() { "(unset)" } else { config.model.clone() }
@@ -2670,17 +2671,18 @@ priv fn role_route_items(config: rainbowblood.Config) -> Vec<PickerItem> needs {
     out.push(PickerItem { id: "advisor-model", label: "advisor model", detail: "${advisor_model} · active=${advisor.active} · source=${advisor.source}".clone(), value: "", current: false })
     let default_profile = if config.default_profile.is_empty() { "(none)" } else { config.default_profile.clone() }
     out.push(PickerItem { id: "default-profile", label: "default task profile", detail: default_profile, value: "", current: false })
+    let custom_roles = config.custom_role_ids()
     for role in rainbowblood.model_roles() {
-        let resolved = config.resolve_role_model(role.clone(), .None, .None)
-        let model_text = if resolved.model.is_empty() { "(disabled)" } else { resolved.model.clone() }
-        let via = if resolved.profile is .Some(profile_name) { " via ${profile_name}".clone() } else { "" }
-        out.push(PickerItem {
-            id: "role-${role}".clone(),
-            label: "@${role}".clone(),
-            detail: "model ${model_text} (${rainbowblood.model_origin_label(resolved.origin)})${via}".clone(),
-            value: role.clone(),
-            current: false,
-        })
+        out.push(role_picker_item(config.clone(), role.clone()))
+    }
+    for role in rainbowblood.model_kind_roles() {
+        out.push(role_picker_item(config.clone(), role.clone()))
+    }
+    for role in custom_roles {
+        if rainbowblood.is_model_role(role.clone()) || rainbowblood.is_model_kind_role(role.clone()) {
+            continue()
+        }
+        out.push(role_picker_item(config.clone(), role.clone()))
     }
     for profile in config.task_profiles {
         let resolved = config.resolve_task_model(.Some(profile.name.clone()), .None, .None)
@@ -2694,6 +2696,26 @@ priv fn role_route_items(config: rainbowblood.Config) -> Vec<PickerItem> needs {
         })
     }
     out
+}
+
+/// One /roles browser row: the effective tag (or the role id when the role
+/// has no tag), the resolved model with its origin and the assignment
+/// profile. The chip is embedded in the detail because PickerItem has no
+/// color field; the row id is role-<role> and value is the role id so the
+/// accept arm can open model assignment for the role.
+priv fn role_picker_item(config: rainbowblood.Config, role: str) -> PickerItem {
+    let info = config.role_info(role.clone())
+    let tag = if info.tag.is_empty() { role.clone() } else { info.tag.clone() }
+    let resolved = config.resolve_role_model(role.clone(), .None, .None)
+    let model_text = if resolved.model.is_empty() { "(disabled)" } else { resolved.model.clone() }
+    let via = if resolved.profile is .Some(profile_name) { " via ${profile_name}".clone() } else { "" }
+    PickerItem {
+        id: "role-${role}".clone(),
+        label: "@${role}".clone(),
+        detail: "${tag} · model ${model_text} (${rainbowblood.model_origin_label(resolved.origin)})${via}".clone(),
+        value: role.clone(),
+        current: false,
+    }
 }
 
 priv fn overlay_open_roles(mut state: ComposerState) needs { std.sys.Env } {
@@ -3220,8 +3242,14 @@ priv fn overlay_activate_item(
         }
         overlay_close(mut state)
     } else if target is PickerTarget.Roles {
-        state.status_note = "read-only — use /profile NAME MODEL to change routing"
-        overlay_close(mut state)
+        let role_name = item.value.clone()
+        if item.id.starts_with("role-") && !role_name.is_empty() {
+            state.status_note = "assign a model for @${role_name} — Enter accepts, Esc closes"
+            overlay_open_profile_model(mut state, role_name)
+        } else {
+            state.status_note = "read-only — use /profile NAME MODEL to change routing"
+            overlay_close(mut state)
+        }
     } else if target is PickerTarget.Effort {
         let level = item.value.clone()
         let label = if level.is_empty() { "default" } else { level.clone() }
