@@ -87,6 +87,7 @@ struct EngineTurnOutcome {
     completed: bool
     cancelled: bool
     failure: Option<str>
+    provider_failed: bool
     queued: bool
     usage_ledger: UsageLedger
     token_stats: TokenStats
@@ -430,7 +431,7 @@ priv fn engine_turn(
     if stop_hooks is .Some(hooks) && hooks.block is .Some(reason) {
         engine_event(event_sink, Event.Error { message: reason.clone() })
         let _ = cancel_flag.store(ENGINE_TURN_IDLE, .SeqCst)
-        return EngineTurnOutcome { completed: false, cancelled: cancelled, failure: .Some(reason.clone()), queued: false, usage_ledger: usage_ledger, token_stats: token_stats }
+        return EngineTurnOutcome { completed: false, cancelled: cancelled, failure: .Some(reason.clone()), provider_failed: false, queued: false, usage_ledger: usage_ledger, token_stats: token_stats }
     }
     if stop_hooks is .Some(hooks) {
         for note in hooks.notes.view_of() {
@@ -451,9 +452,50 @@ priv fn engine_turn(
         completed: completed,
         cancelled: cancelled,
         failure: failure,
+        provider_failed: turn_failed,
         queued: queued,
         usage_ledger: usage_ledger,
         token_stats: token_stats,
+    }
+}
+
+
+priv fn engine_turn_with_fallback(
+    mut conversation: Conversation,
+    mut run: RunConfig,
+    mut config: Config,
+    specs: Vec<ToolSpec>,
+    mut api_key: str,
+    mut prefix_monitor: PrefixRuntime,
+    mut journal_cursor: JournalCursor,
+    command_ch: std.sync.Channel<EngineCommand>,
+    deferred_ch: std.sync.Channel<EngineCommand>,
+    cancel_flag: std.sync.Atomic<u64>,
+    hook_env: std.sys.EnvMap,
+    event_sink: std.sync.Sink<Event>,
+    compaction_entries: std.sync.Channel<str>,
+    compaction_sink: std.sync.Sink<str>,
+    config_path: str,
+    token_stats_path: str,
+    plan_mode: bool,
+    mut seen_model: str,
+    mut seen_provider: str
+) -> EngineTurnOutcome needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Clock, http.Client, std.sys.Env } {
+    let fallback_index: u64 = 0
+    loop {
+        let outcome = engine_turn(mut conversation, mut run, config.clone(), engine_plan_mode_specs(specs.clone(), plan_mode), api_key.clone(), config.session_path.clone(), mut prefix_monitor, mut journal_cursor, command_ch, deferred_ch, cancel_flag, hook_env.clone(), event_sink, compaction_entries, compaction_sink, config_path.clone(), token_stats_path.clone())
+        if !outcome.provider_failed || fallback_index >= config.fallback_models.len() {
+            return outcome
+        }
+        let next_ref = config.fallback_models[fallback_index].clone()
+        fallback_index += 1u64
+        config = Config.select_model(config.clone(), next_ref.clone())
+        api_key = runtime_api_key(config.clone())
+        run = config.run_config()
+        run.plan_mode = plan_mode
+        conversation.max_turns = run.max_turns
+        let _ = engine_reconcile_prefix_identity(mut prefix_monitor, mut seen_model, mut seen_provider, config.clone())
+        engine_event(event_sink, Event.Status { text: "falling back to provider ${engine_provider_label(config.clone())} / model ${next_ref.clone()}" })
     }
 }
 
@@ -700,7 +742,7 @@ pub fn run_engine_session_loop(command_ch: std.sync.Channel<EngineCommand>, even
                     run.plan_mode = plan_mode
                     conversation.max_turns = run.max_turns
                     engine_event(event_sink, Event.TurnStarted { model: config.model.clone(), provider: config.provider.clone() })
-                    let outcome = engine_turn(mut conversation, mut run, config.clone(), engine_plan_mode_specs(specs.clone(), plan_mode), api_key.clone(), config.session_path.clone(), mut prefix_monitor, mut journal_cursor, command_ch, deferred_ch, cancel_flag, hook_env.clone(), event_sink, compaction_entries, compaction_sink, engine_config_path.clone(), token_stats_path.clone())
+                    let outcome = engine_turn_with_fallback(mut conversation, mut run, mut config, specs, mut api_key, mut prefix_monitor, mut journal_cursor, command_ch, deferred_ch, cancel_flag, hook_env.clone(), event_sink, compaction_entries, compaction_sink, engine_config_path.clone(), token_stats_path.clone(), plan_mode, mut seen_model, mut seen_provider)
                     usage_ledger = outcome.usage_ledger
                     token_stats = outcome.token_stats
                     if outcome.failure is .Some(message) { last_failure = .Some(message) }
@@ -748,7 +790,7 @@ pub fn run_engine_session_loop(command_ch: std.sync.Channel<EngineCommand>, even
                 last_prompt = text.clone()
                 engine_event(event_sink, Event.PromptInjected { text })
                 engine_event(event_sink, Event.TurnStarted { model: config.model.clone(), provider: config.provider.clone() })
-                let outcome = engine_turn(mut conversation, mut run, config.clone(), engine_plan_mode_specs(specs.clone(), plan_mode), api_key.clone(), config.session_path.clone(), mut prefix_monitor, mut journal_cursor, command_ch, deferred_ch, cancel_flag, hook_env.clone(), event_sink, compaction_entries, compaction_sink, engine_config_path.clone(), token_stats_path.clone())
+                let outcome = engine_turn_with_fallback(mut conversation, mut run, mut config, specs, mut api_key, mut prefix_monitor, mut journal_cursor, command_ch, deferred_ch, cancel_flag, hook_env.clone(), event_sink, compaction_entries, compaction_sink, engine_config_path.clone(), token_stats_path.clone(), plan_mode, mut seen_model, mut seen_provider)
                 usage_ledger = outcome.usage_ledger
                 token_stats = outcome.token_stats
                 if outcome.failure is .Some(message) { last_failure = .Some(message) }
@@ -768,7 +810,7 @@ pub fn run_engine_session_loop(command_ch: std.sync.Channel<EngineCommand>, even
                     run.plan_mode = plan_mode
                     conversation.max_turns = run.max_turns
                     engine_event(event_sink, Event.TurnStarted { model: config.model.clone(), provider: config.provider.clone() })
-                    let outcome = engine_turn(mut conversation, mut run, config.clone(), engine_plan_mode_specs(specs.clone(), plan_mode), api_key.clone(), config.session_path.clone(), mut prefix_monitor, mut journal_cursor, command_ch, deferred_ch, cancel_flag, hook_env.clone(), event_sink, compaction_entries, compaction_sink, engine_config_path.clone(), token_stats_path.clone())
+                    let outcome = engine_turn_with_fallback(mut conversation, mut run, mut config, specs, mut api_key, mut prefix_monitor, mut journal_cursor, command_ch, deferred_ch, cancel_flag, hook_env.clone(), event_sink, compaction_entries, compaction_sink, engine_config_path.clone(), token_stats_path.clone(), plan_mode, mut seen_model, mut seen_provider)
                     usage_ledger = outcome.usage_ledger
                     token_stats = outcome.token_stats
                     if outcome.failure is .Some(message) { last_failure = .Some(message) }
@@ -993,7 +1035,7 @@ pub fn run_engine_session_loop(command_ch: std.sync.Channel<EngineCommand>, even
                 run.plan_mode = plan_mode
                 conversation.max_turns = run.max_turns
                 engine_event(event_sink, Event.TurnStarted { model: config.model.clone(), provider: config.provider.clone() })
-                let outcome = engine_turn(mut conversation, mut run, config.clone(), engine_plan_mode_specs(specs.clone(), plan_mode), api_key.clone(), config.session_path.clone(), mut prefix_monitor, mut journal_cursor, command_ch, deferred_ch, cancel_flag, hook_env.clone(), event_sink, compaction_entries, compaction_sink, engine_config_path.clone(), token_stats_path.clone())
+                let outcome = engine_turn_with_fallback(mut conversation, mut run, mut config, specs, mut api_key, mut prefix_monitor, mut journal_cursor, command_ch, deferred_ch, cancel_flag, hook_env.clone(), event_sink, compaction_entries, compaction_sink, engine_config_path.clone(), token_stats_path.clone(), plan_mode, mut seen_model, mut seen_provider)
                 usage_ledger = outcome.usage_ledger
                 token_stats = outcome.token_stats
                 if outcome.failure is .Some(message) { last_failure = .Some(message) }

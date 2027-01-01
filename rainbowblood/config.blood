@@ -145,6 +145,9 @@ pub struct Config {
     /// `app.tools.expand`, `app.sessions.toggle`, `app.history.prev`). The
     /// empty default keeps every built-in chord.
     pub keybindings: Vec<KeybindingOverride> = []
+    /// Fallback model references (optionally "provider/model") tried in order
+    /// when the active provider's retries are exhausted or overflow caps out.
+    pub fallback_models: Vec<str> = []
 }
 
 /// A user keybinding override: a TUI action id mapped to one chord (for
@@ -2759,6 +2762,41 @@ test "reconcile active provider follows bare bound model and qualified route" {
     assert qualified.active_provider == "b"
     let unknown = Config.reconcile_active_provider(config, "unbound")
     assert unknown.active_provider == "a"
+}
+
+test "fallback models round-trip through JSON and select_model walks them" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        let config = Config {
+            providers: [
+                ProviderProfile { id: "a", kind: ProviderKind.OpenAiCompatible, base_url: "https://a.example/v1" },
+                ProviderProfile { id: "b", kind: ProviderKind.OpenAiCompatible, base_url: "https://b.example/v1" },
+                ProviderProfile { id: "c", kind: ProviderKind.OpenAiCompatible, base_url: "https://c.example/v1" },
+            ],
+            models: [
+                ModelProfile { id: "m-a", context_window: 8192u64, max_output_tokens: 1024u64, local: true, provider: .Some("a") },
+                ModelProfile { id: "m-b", context_window: 16384u64, max_output_tokens: 2048u64, local: true, provider: .Some("b") },
+                ModelProfile { id: "m-c", context_window: 32768u64, max_output_tokens: 4096u64, local: true, provider: .Some("c") },
+            ],
+            fallback_models: ["m-b", "c/m-c"],
+            ..Config.default()
+        }
+        save_config("/fallback.json", config.clone())?
+        let loaded = load_config_file("/fallback.json")?
+        assert loaded.fallback_models.len() == 2u64
+        assert loaded.fallback_models[0] == "m-b"
+        assert loaded.fallback_models[1] == "c/m-c"
+        // select_model walks each fallback reference: provider and limits follow.
+        let on_b = Config.select_model(config.clone(), loaded.fallback_models[0].clone())
+        assert on_b.model == "m-b"
+        assert on_b.active_provider == "b"
+        assert on_b.context_window == 16384u64
+        assert on_b.max_tokens == 2048u64
+        let on_c = Config.select_model(config.clone(), loaded.fallback_models[1].clone())
+        assert on_c.model == "c/m-c"
+        assert on_c.active_provider == "c"
+        assert on_c.context_window == 32768u64
+        assert on_c.max_tokens == 4096u64
+    }
 }
 
 test "reconcile active provider ignores a disabled qualified route" {
