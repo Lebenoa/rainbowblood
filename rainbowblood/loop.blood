@@ -170,6 +170,12 @@ priv fn recovery_execute_batch(
     updated
 }
 
+/// Maximum compact-and-continue rounds for a provider context overflow.
+/// Each round runs one forced compaction, then continues the turn with a
+/// fresh request built from the rewritten conversation (never a replay of
+/// the rejected request). Mirrors OMP's overflow recovery bound.
+const OVERFLOW_RECOVERY_MAX_ROUNDS: u64 = 3
+
 priv fn run_agent_core(
     mut conversation: Conversation,
     config: RunConfig,
@@ -324,30 +330,44 @@ priv fn run_agent_core(
             if !facts.policy.enabled {
                 fail AgentError.Provider { message: "provider context overflow; enable compaction to recover" }
             }
-            let _ = emit(Event.Status { text: "provider context overflow; compacting before retry" })
-            match run_compaction_pass(conversation, session_path, compaction_session_id, compaction_cwd, facts, compaction_stream, 0u64, .None, compaction_seq, true, .Some(live_from), compaction_specs.view_of(), compaction_request_stream) {
-                .Compacted { conversation: rewritten, entry_id, .. } => {
-                    live_from = live_boundary_after_compaction(live_from, conversation.messages.len(), rewritten.messages.len())
-                    conversation = rewritten
-                    let _ = on_compacted(entry_id)
-                    compaction_seq += 1u64
-                    last_prompt_tokens = 0u64
-                    dead_end = .None
-                    if std.tasks.scope_cancelled() { fail AgentError.Cancelled }
-                    // Retry the rejected provider request, not the turn or the
-                    // tool executor. Previously settled results stay settled.
-                    batch = stream(conversation, config)
-                    if batch_context_overflow(batch) {
-                        fail AgentError.Provider { message: "provider context still overflows after compaction; no tool calls were replayed" }
-                    }
-                },
-                .Declined => {
-                    fail AgentError.Provider { message: "provider context overflow; no older context can be compacted within the configured budget" }
-                },
-                .Blocked { .. } => {
-                    if std.tasks.scope_cancelled() { fail AgentError.Cancelled }
-                    fail AgentError.Provider { message: "provider context overflow; the summary request or journal write failed; no tool calls were replayed" }
-                },
+            // OMP-style recovery: the rejected request never delivered an
+            // assistant message, so the failed turn is already dropped. Run a
+            // forced compaction, then continue the turn with a fresh request
+            // built from the rewritten conversation - never a replay of the
+            // identical request. Previously settled tool results stay settled.
+            let overflow_rounds: u64 = 0
+            let overflow_resolved: bool = false
+            while !overflow_resolved && overflow_rounds < OVERFLOW_RECOVERY_MAX_ROUNDS {
+                overflow_rounds += 1u64
+                let _ = emit(Event.Status { text: "provider context overflow; compacting before retry (round ${overflow_rounds})" })
+                match run_compaction_pass(conversation, session_path, compaction_session_id, compaction_cwd, facts, compaction_stream, 0u64, .None, compaction_seq, true, .Some(live_from), compaction_specs.view_of(), compaction_request_stream) {
+                    .Compacted { conversation: rewritten, entry_id, .. } => {
+                        live_from = live_boundary_after_compaction(live_from, conversation.messages.len(), rewritten.messages.len())
+                        conversation = rewritten
+                        let _ = on_compacted(entry_id)
+                        compaction_seq += 1u64
+                        last_prompt_tokens = 0u64
+                        dead_end = .None
+                        if std.tasks.scope_cancelled() { fail AgentError.Cancelled }
+                        // Continue the turn on the rewritten history: build the
+                        // next request from the compacted conversation, not a
+                        // replay of the rejected one.
+                        batch = stream(conversation, config)
+                        if !batch_context_overflow(batch) {
+                            overflow_resolved = true
+                        }
+                    },
+                    .Declined => {
+                        fail AgentError.Provider { message: "provider context overflow; no older context can be compacted within the configured budget" }
+                    },
+                    .Blocked { .. } => {
+                        if std.tasks.scope_cancelled() { fail AgentError.Cancelled }
+                        fail AgentError.Provider { message: "provider context overflow; the summary request or journal write failed; no tool calls were replayed" }
+                    },
+                }
+            }
+            if !overflow_resolved {
+                fail AgentError.Provider { message: "provider context still overflows after ${OVERFLOW_RECOVERY_MAX_ROUNDS} compaction rounds; no tool calls were replayed" }
             }
         }
         // Track the provider-reported context tokens for the compaction trigger.
@@ -1121,7 +1141,8 @@ priv fn run_compaction_pass(
         // Journal sync failed: leave the conversation and journal unchanged.
         return .Blocked { cut_key: first_kept_entry_id }
     }
-    let entry = compaction_entry_from_summary(summary, entry_id.clone(), parent.clone(), timestamp, first_kept_entry_id.clone(), tokens_before, .Some(residual_estimate), .Some(CompactionMethod.Remote))
+    let entry_method: Option<CompactionMethod> = if aligned { .Some(CompactionMethod.Remote) } else { .None }
+    let entry = compaction_entry_from_summary(summary, entry_id.clone(), parent.clone(), timestamp, first_kept_entry_id.clone(), tokens_before, .Some(residual_estimate), entry_method)
     let journal_entry: Option<JournalEntry> = try {
         .Some(conversation_journal_compaction_entry(entry, parent)?)
     } catch {
@@ -2898,6 +2919,130 @@ test "a long single-turn run compacts at real world scale" {
         // tail that fits the 40K kept-tail budget (~62 messages), so the live
         // conversation is far smaller than the run.
         assert resumed.messages.len() < 100u64
+    }
+}
+
+test "provider context overflow compacts and continues the turn on the rewritten history" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live, std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Empty, http.Client.Stub(.empty()) } {
+        let session_path: str = "/overflow.json"
+        let conversation = compaction_test_conversation()
+        let stream_calls: u64 = 0
+        let completed = run_agent_persistent_batch_compaction(
+            mut conversation,
+            RunConfig {},
+            { (_: view Conversation, _: RunConfig) -> StreamBatch =>
+                stream_calls += 1u64
+                if stream_calls == 1u64 {
+                    StreamBatch { events: [], error: .Some(AgentError.Provider { message: "context window is too small" }) }
+                } else {
+                    StreamBatch { events: [StreamEvent.Text { delta: "done" }, StreamEvent.Done], error: .None }
+                }
+            },
+            { (_: view Conversation) -> StreamBatch =>
+                StreamBatch { events: [StreamEvent.Text { delta: "SUMMARY" }, StreamEvent.Done], error: .None }
+            },
+            session_path,
+            CompactionLoopFacts { context_window: 100000u64, compaction_context_window: 100000u64, output_reserve: 0u64, template_overhead: 0u64, policy: CompactionPolicy { enabled: true, reserve_tokens: .None, threshold_tokens: .Some(100000u64), threshold_percent: .None }, keep_recent_tokens: 200u64 },
+            { (move _: str) -> std.Result<(), AgentError> => .Ok(()) }
+        )?
+        assert completed
+        assert stream_calls == 2
+        let journal = std.sys.Fs.read_text(session_path)?
+        assert journal.contains("compaction")
+        let resumed = load_conversation(session_path)?
+        assert resumed.messages[0u64].content.contains("[compaction summary]")
+        assert resumed.messages[resumed.messages.len() - 1u64].content == "done"
+    }
+}
+
+test "overflow compaction records the remote method only for the aligned path" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live, std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Empty, http.Client.Stub(.empty()) } {
+        let aligned_path: str = "/aligned.json"
+        let aligned_conv = compaction_test_conversation()
+        let aligned_calls: u64 = 0
+        let completed = run_agent_persistent_batch_compaction_advisor_observed_aligned(
+            mut aligned_conv,
+            RunConfig {},
+            { (_: view Conversation, _: RunConfig) -> StreamBatch =>
+                aligned_calls += 1u64
+                if aligned_calls == 1u64 {
+                    StreamBatch { events: [], error: .Some(AgentError.Provider { message: "context_window_exceeded" }) }
+                } else {
+                    StreamBatch { events: [StreamEvent.Text { delta: "done" }, StreamEvent.Done], error: .None }
+                }
+            },
+            { (_: view Conversation) -> StreamBatch =>
+                StreamBatch { events: [StreamEvent.Text { delta: "SUMMARY" }, StreamEvent.Done], error: .None }
+            },
+            .None,
+            { (_: view Conversation) -> StreamBatch =>
+                StreamBatch { events: [], error: .None }
+            },
+            { (move _: Event) -> std.Result<(), AgentError> => .Ok(()) },
+            aligned_path,
+            CompactionLoopFacts { kv_aligned: true, context_window: 100000u64, compaction_context_window: 100000u64, output_reserve: 0u64, template_overhead: 0u64, policy: CompactionPolicy { enabled: true, reserve_tokens: .None, threshold_tokens: .Some(100000u64), threshold_percent: .None }, keep_recent_tokens: 200u64 },
+            { (move _: str) -> std.Result<(), AgentError> => .Ok(()) },
+            { (_: view CompactionSummaryRequest) -> StreamBatch =>
+                StreamBatch { events: [StreamEvent.Text { delta: "SUMMARY" }, StreamEvent.Done], error: .None }
+            }
+        )?
+        assert completed
+        let journal = std.sys.Fs.read_text(aligned_path)?
+        assert journal.contains("\"method\":\"remote\"")
+        let independent_path: str = "/independent.json"
+        let independent_conv = compaction_test_conversation()
+        let independent_calls: u64 = 0
+        let completed2 = run_agent_persistent_batch_compaction(
+            mut independent_conv,
+            RunConfig {},
+            { (_: view Conversation, _: RunConfig) -> StreamBatch =>
+                independent_calls += 1u64
+                if independent_calls == 1u64 {
+                    StreamBatch { events: [], error: .Some(AgentError.Provider { message: "context_window_exceeded" }) }
+                } else {
+                    StreamBatch { events: [StreamEvent.Text { delta: "done" }, StreamEvent.Done], error: .None }
+                }
+            },
+            { (_: view Conversation) -> StreamBatch =>
+                StreamBatch { events: [StreamEvent.Text { delta: "SUMMARY" }, StreamEvent.Done], error: .None }
+            },
+            independent_path,
+            CompactionLoopFacts { context_window: 100000u64, compaction_context_window: 100000u64, output_reserve: 0u64, template_overhead: 0u64, policy: CompactionPolicy { enabled: true, reserve_tokens: .None, threshold_tokens: .Some(100000u64), threshold_percent: .None }, keep_recent_tokens: 200u64 },
+            { (move _: str) -> std.Result<(), AgentError> => .Ok(()) }
+        )?
+        assert completed2
+        let journal2 = std.sys.Fs.read_text(independent_path)?
+        assert journal2.contains("compaction")
+        assert !journal2.contains("\"method\"")
+    }
+}
+
+test "overflow recovery gives up after the round cap when the provider keeps overflowing" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live, std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Empty, http.Client.Stub(.empty()) } {
+        let session_path: str = "/overflow-cap.json"
+        let conversation = compaction_test_conversation()
+        let failure: Option<str> = try {
+            let _ = run_agent_persistent_batch_compaction(
+                mut conversation,
+                RunConfig {},
+                { (_: view Conversation, _: RunConfig) -> StreamBatch =>
+                    StreamBatch { events: [], error: .Some(AgentError.Provider { message: "context window is too small" }) }
+                },
+                { (_: view Conversation) -> StreamBatch =>
+                    StreamBatch { events: [StreamEvent.Text { delta: "SUMMARY" }, StreamEvent.Done], error: .None }
+                },
+                session_path,
+                CompactionLoopFacts { context_window: 100000u64, compaction_context_window: 100000u64, output_reserve: 0u64, template_overhead: 0u64, policy: CompactionPolicy { enabled: true, reserve_tokens: .None, threshold_tokens: .Some(100000u64), threshold_percent: .None }, keep_recent_tokens: 200u64 },
+                { (move _: str) -> std.Result<(), AgentError> => .Ok(()) }
+            )?
+            .None
+        } catch {
+            AgentError.Provider { message } => .Some(message),
+            AgentError.Cancelled => .Some("cancelled"),
+        }
+        let .Some(failure) = failure else { assert false }
+        assert failure.contains("still overflows")
+        assert failure.contains("3 compaction rounds")
     }
 }
 
