@@ -86,6 +86,7 @@ pub struct Chat {
     pub model: str = ""
     pub provider: str = ""
     pub roles: Vec<shell.RoleRow> = []
+    pub models: Vec<str> = []
 }
 
 /// One message enum shared by every host: hosts simply never send the
@@ -103,6 +104,7 @@ pub enum Msg {
     KeyClear
     KeyField(ui.FieldChange)
     SettingsToggle
+    RoleCycle { index: u64 }
 }
 
 /// Keep the transcript bounded: drop the oldest rows past 4000.
@@ -236,6 +238,38 @@ pub fn request_resume(mut s: shell.Chat, index: u64) {
 }
 
 /// Braille busy-spinner frame for the header indicator.
+/// Advance one role row's assigned model to the next candidate in the
+/// configured model roster, wrapping to inherit (empty) after the last.
+/// Records the change as a ROLEMODEL pending command the desktop host turns
+/// into an EngineCommand.SetProfileModel; the web host ignores it.
+pub fn role_cycle(mut s: shell.Chat, index: u64) -> bool {
+    if index >= s.roles.len() || s.models.len() == 0u64 {
+        return false
+    }
+    let current = s.roles[index].model.clone()
+    let next: str = if current.is_empty() {
+        s.models[0].clone()
+    } else {
+        let pos = 0u64
+        let found = false
+        while pos < s.models.len() {
+            if s.models[pos].clone() == current {
+                found = true
+                break()
+            }
+            pos = pos + 1u64
+        }
+        if !found || pos + 1u64 >= s.models.len() {
+            ""
+        } else {
+            s.models[pos + 1u64].clone()
+        }
+    }
+    s.roles[index].model = next.clone()
+    s.pending_cmd = "ROLEMODEL\t${s.roles[index].role}\t${next}"
+    true
+}
+
 pub fn spin_glyph(tick: u64) -> str {
     let frames = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"]
     frames[tick % 10u64].clone()
@@ -379,7 +413,7 @@ pub fn draw(s: shell.Chat, mut v: ui.View<shell.Msg>) {
                     let note_st = v.style(ui.Style { font: ui.Font.sized(10.5, ui.FACE_REGULAR), color: .Some(t.muted) })
                     v.text("key_note", "Stored in ~/.rainbowblood/keys.json · the env var wins over the store.", note_st)
                     v.rect("card_div3", ui.Box { w: .Fill, h: ui.Sizing.Fixed { pt: 1.0 }, style: divider_st })
-                    v.text("roles_label", "MODEL ROLES", label_st)
+                    v.text("roles_label", "MODEL ROLES · click a row to cycle its model", label_st)
                     v.scroll("roles_list", ui.Box { w: .Fill, h: ui.Sizing.Fixed { pt: 132.0 }, gap: 2.0 }) { mut v =>
                         if s.roles.len() == 0u64 {
                             let none_st = v.style(ui.Style { font: ui.Font.sized(10.5, ui.FACE_REGULAR), color: .Some(t.muted) })
@@ -391,8 +425,13 @@ pub fn draw(s: shell.Chat, mut v: ui.View<shell.Msg>) {
                             let chip_text = if row.tag.is_empty() { row.role.clone() } else { row.tag.clone() }
                             let chip_color = if row.color == "accent" { t.accent } else { t.muted }
                             let chip_st = v.style(ui.Style { font: ui.Font.sized(10.5, ui.FACE_MEDIUM), color: .Some(chip_color) })
-                            let model_text = if row.model.is_empty() { "(disabled)" } else { shell.clip(row.model.clone(), 22) }
-                            v.text("role_row_${ri}", "${chip_text} · @${row.role} · ${model_text}", chip_st)
+                            let model_text = if row.model.is_empty() { "(inherit)" } else { shell.clip(row.model.clone(), 22) }
+                            let row_label = "${chip_text} · @${row.role} · ${model_text}"
+                            let row_st = v.style(ui.Style { hover_bg: .Some(t.bg), radius: 6.0 })
+                            v.row("role_btn_${ri}", ui.Box { w: .Fill, gap: 6.0, style: row_st }) { mut v =>
+                                v.text("role_row_${ri}", row_label, chip_st)
+                            }
+                            v.on_click(shell.Msg.RoleCycle { index: ri })
                             ri += 1u64
                         }
                     }
@@ -439,6 +478,7 @@ pub fn on(mut s: shell.Chat, move change: shell.Msg, move cmds: ui.Cmds<shell.Ms
         shell.Msg.KeyToggle => { s.key_open = !s.key_open }
         shell.Msg.KeySave => ()
         shell.Msg.KeyClear => ()
+        shell.Msg.RoleCycle { index } => { let _ = shell.role_cycle(mut s, index) }
         shell.Msg.SettingsToggle => { s.settings_open = !s.settings_open }
     }
     cmds.after(std.time.millis(16), shell.Msg.Pump)
@@ -557,4 +597,29 @@ test "shell patch_model folds every patch kind into rows and state" {
     assert t.kept.len() == 3u64 && t.kept[2].kind == ROW_TOOL_RESULT
     let _ = shell.patch_model(mut t, PATCH_ERROR, u8s(std.json.encode(shell.MessageBody { message: "boom" })))
     assert !t.busy && t.kept[3].kind == ROW_ERROR
+}
+
+test "shell role_cycle walks the roster and wraps to inherit" {
+    let t = shell.Chat {
+        models: ["m1", "m2", "m3"],
+        roles: [shell.RoleRow { role: "smol", tag: "S", name: "Sprite", color: "accent", model: "" }],
+    }
+    // empty assignment cycles to the first roster model
+    let ok = shell.role_cycle(mut t, 0u64)
+    assert ok
+    assert t.roles[0].model == "m1"
+    assert t.pending_cmd == "ROLEMODEL	smol	m1"
+    // then on to the next candidates
+    shell.role_cycle(mut t, 0u64)
+    assert t.roles[0].model == "m2"
+    shell.role_cycle(mut t, 0u64)
+    assert t.roles[0].model == "m3"
+    // after the last candidate, wrap back to inherit (empty)
+    shell.role_cycle(mut t, 0u64)
+    assert t.roles[0].model.is_empty()
+    assert t.pending_cmd == "ROLEMODEL	smol\t"
+    // out of range and empty rosters are refused
+    assert !shell.role_cycle(mut t, 1u64)
+    let empty_roster = shell.Chat {}
+    assert !shell.role_cycle(mut empty_roster, 0u64)
 }

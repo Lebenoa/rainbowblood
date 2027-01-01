@@ -66,6 +66,7 @@ pub enum EngineCommand {
    Stop
     KeysSet { name: str, value: str }
     KeysRm { name: str }
+    SetProfileModel { profile: str, model: Option<str> }
 }
 
 /// What one engine session produced. The frontend formats the final text
@@ -1105,6 +1106,25 @@ pub fn run_engine_session_loop(command_ch: std.sync.Channel<EngineCommand>, even
                     engine_event(event_sink, Event.Status { text: "removed ${name} from the store" })
                 } catch {
                     std.sys.IoError { .. } => engine_event(event_sink, Event.Status { text: "keys: could not write ${rainbowblood_keys_path()}" }),
+                }
+            },
+            EngineCommand.SetProfileModel { profile, model } => {
+                if !started { continue() }
+                let chosen: Option<str> = match model { .Some(value) => .Some(value.clone()), .None => .None }
+                let label: str = match chosen.clone() { .Some(m) => m.clone(), .None => "(inherit)".clone() }
+                let base = match load_layered_config(engine_config_path.clone()) {
+                    .Ok(layered) => layered.config.clone(),
+                    .Err(_) => config.clone(),
+                }
+                let updated_profiles = rainbowblood.assign_profile_model(base.task_profiles.clone(), profile.clone(), chosen)
+                let updated = base
+                updated.task_profiles = updated_profiles
+                try {
+                    rainbowblood.save_config(engine_config_path.clone(), updated.clone())?
+                    config = engine_reload_config(engine_config_path.clone(), config)
+                    engine_event(event_sink, Event.Status { text: "role @${profile}: model ${label}" })
+                } catch {
+                    std.sys.IoError { .. } => engine_event(event_sink, Event.Status { text: "roles: could not write ${engine_config_path}" }),
                 }
             },
             EngineCommand.Stop => {

@@ -86,6 +86,13 @@ fn native_tick(mut s: shell.Chat, events: std.sync.Channel<rainbowblood.Event>, 
         let _ = command_sink.try_send(rainbowblood.EngineCommand.KeysRm { name: name })
     } else if cmd.starts_with("RESUME\t") {
         shell.append_row(mut s, shell.ROW_STATUS, "session resume is not wired in the desktop shell yet")
+    } else if cmd.starts_with("ROLEMODEL\t") {
+        let rest = cmd["ROLEMODEL\t".len()..].clone()
+        let tab = try { std.text.find(rest, "\t")? } catch { std.NotFound { .. } => rest.len() }
+        let profile = rest[0..tab].clone()
+        let value = rest[tab + 1u64..].clone()
+        let model: Option<str> = if value.is_empty() { .None } else { .Some(value.clone()) }
+        let _ = command_sink.try_send(rainbowblood.EngineCommand.SetProfileModel { profile: profile, model: model })
     }
 }
 
@@ -161,6 +168,16 @@ fn desktop_config_path() -> str needs { std.sys.Env } {
 /// row carries the role's effective tag (or the role id when untagged), the
 /// theme color label, and the resolved model (empty when the role has no
 /// profile assignment).
+/// The configured model ids, in roster order, so role rows can cycle
+/// candidates alongside the current assignment.
+pub fn model_ids_from(config: rainbowblood.Config) -> Vec<str> {
+    let ids: Vec<str> = []
+    for profile in config.models {
+        ids.push(profile.id.clone())
+    }
+    ids
+}
+
 pub fn role_rows_from(config: rainbowblood.Config) -> Vec<shell.RoleRow> {
     let rows: Vec<shell.RoleRow> = []
     let custom = rainbowblood.Config.custom_role_ids(config.clone())
@@ -212,7 +229,7 @@ fn run_desktop(config_path: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.
             .Ok(layered) => layered.effective.clone(),
             .Err(error) => { let _ = rainbowblood.ConfigLayerError.message(error); rainbowblood.Config.default() },
         }
-        let state = shell.Chat { session_path: config_path.clone(), key_status: desktop.key_status_text(key_env.clone()), roles: desktop.role_rows_from(loaded_config) }
+        let state = shell.Chat { session_path: config_path.clone(), key_status: desktop.key_status_text(key_env.clone()), roles: desktop.role_rows_from(loaded_config), models: desktop.model_ids_from(loaded_config) }
         let code = ui.run("rainbowblood", 960.0, 640.0, move state, shell.draw, |mut s: shell.Chat, move msg: shell.Msg, move cmds: ui.Cmds<shell.Msg>| -> ui.Cmds<shell.Msg> {
             match move msg {
                 shell.Msg.Quit => { cmds.quit(); return move cmds }
@@ -226,6 +243,7 @@ fn run_desktop(config_path: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.
                 shell.Msg.KeySave => { let value = s.key_field.value.clone(); if value.is_empty() { s.key_status = "empty; nothing stored" } else { s.pending_cmd = "KEYSET\t${s.key_env}\t${value}"; s.key_status = "storing…" } }
                 shell.Msg.KeyClear => { s.pending_cmd = "KEYRM\t${s.key_env}"; s.key_status = "removing…" }
                 shell.Msg.KeyField(change) => { let _ = s.key_field.apply_change(change) }
+                shell.Msg.RoleCycle { index } => { let _ = shell.role_cycle(mut s, index) }
                 shell.Msg.SettingsToggle => { s.settings_open = !s.settings_open }
             }
             cmds.after(std.time.millis(16), shell.Msg.Pump)
@@ -354,9 +372,35 @@ test "desktop pump drains engine events into the shared model" {
     std.sync.Channel.close(events_ch)
     std.sync.Sink.release(move command_sink)
     std.sync.Sink.release(move event_sink)
+
     std.sync.Channel.release(move command_ch)
     std.sync.Channel.release(move events_ch)
 }
+
+test "desktop native_tick turns a ROLEMODEL pending cmd into a SetProfileModel command" {
+    let command_ch = std.sync.Channel.unbounded<rainbowblood.EngineCommand>()
+    let command_sink = command_ch.sink()
+    let events_ch = std.sync.Channel.unbounded<rainbowblood.Event>()
+    let event_sink = events_ch.sink()
+    let t = shell.Chat {}
+    t.pending_cmd = "ROLEMODEL	smol	m2"
+    desktop.native_tick(mut t, events_ch, command_sink)
+    let cmd = command_ch.try_recv()
+    match cmd {
+        .Ok(rainbowblood.EngineCommand.SetProfileModel { profile, model }) => {
+            assert profile == "smol"
+            assert model is .Some("m2")
+        }
+        _ => assert false,
+    }
+    std.sync.Channel.close(command_ch)
+    std.sync.Channel.close(events_ch)
+    std.sync.Sink.release(move command_sink)
+    std.sync.Sink.release(move event_sink)
+    std.sync.Channel.release(move command_ch)
+    std.sync.Channel.release(move events_ch)
+}
+
 test "desktop role rows follow config role metadata and routing" {
     let config = rainbowblood.Config {
         models: [
@@ -391,4 +435,20 @@ test "desktop role rows follow config role metadata and routing" {
         i += 1u64
     }
     assert found_coder
+}
+
+test "desktop model_ids_from returns the roster in order" {
+    let config = rainbowblood.Config {
+        models: [
+            rainbowblood.ModelProfile { id: "b", context_window: 4096u64, max_output_tokens: 1024u64, local: false },
+            rainbowblood.ModelProfile { id: "a", context_window: 8192u64, max_output_tokens: 2048u64, local: false },
+            rainbowblood.ModelProfile { id: "c", context_window: 16384u64, max_output_tokens: 4096u64, local: true },
+        ],
+        ..rainbowblood.Config.default()
+    }
+    let ids = desktop.model_ids_from(config)
+    assert ids.len() == 3u64
+    assert ids[0] == "b"
+    assert ids[1] == "a"
+    assert ids[2] == "c"
 }
