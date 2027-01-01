@@ -523,7 +523,7 @@ priv fn engine_turn_with_fallback(
         }
         let next_ref = config.fallback_models[fallback_index].clone()
         fallback_index += 1u64
-        let target = engine_fallback_resolve(config.clone(), next_ref.clone())
+        let target = engine_fallback_resolve(config.clone(), next_ref)
         if target is .None {
             continue()
         }
@@ -800,7 +800,7 @@ pub fn run_engine_session_loop(command_ch: std.sync.Channel<EngineCommand>, even
                 // config file does not spell one out.
                 if !active_session_path.is_empty() {
                     config.session_path = active_session_path.clone()
-                    config.session_id = active_session_id.clone()
+                    config.session_id = active_session_id
                 }
                 apply_launch_overrides(mut config, launch_overrides)
                 let _ = engine_reconcile_prefix_identity(mut prefix_monitor, mut seen_model, mut seen_provider, config.clone())
@@ -1111,7 +1111,7 @@ pub fn run_engine_session_loop(command_ch: std.sync.Channel<EngineCommand>, even
             EngineCommand.SetProfileModel { profile, model } => {
                 if !started { continue() }
                 let chosen: Option<str> = match model { .Some(value) => .Some(value.clone()), .None => .None }
-                let label: str = match chosen.clone() { .Some(m) => m.clone(), .None => "(inherit)".clone() }
+                let label: str = match chosen.clone() { .Some(m) => m.clone(), .None => "(inherit)" }
                 let base = match load_layered_config(engine_config_path.clone()) {
                     .Ok(layered) => layered.config.clone(),
                     .Err(_) => config.clone(),

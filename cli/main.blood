@@ -818,7 +818,7 @@ priv fn run_agent_headless_with(move config_path: str, prompt_text: str, model_o
        let engine_task = fork {
            provide { std.sys.Env.Fixed(engine_env.clone()) } { rainbowblood.run_engine_session_loop(command_ch, event_sink, cancel_flag) }
        }
-        let _ = command_sink.send(rainbowblood.EngineCommand.SessionStart { config_path: config_path.clone(), prompt: prompt_text.clone(), model_override: model_override.clone(), provider_override: provider_override.clone(), overrides: overrides.clone() })
+        let _ = command_sink.send(rainbowblood.EngineCommand.SessionStart { config_path: config_path, prompt: prompt_text.clone(), model_override: model_override.clone(), provider_override: provider_override.clone(), overrides: overrides.clone() })
         let first_start = true
         let last_error: Option<str> = .None
         let finished = false

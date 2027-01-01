@@ -6949,7 +6949,7 @@ pub fn run_agent_tui(
         let engine = fork {
             let config_path = task_path.clone()
             let task_patch = try {
-                tui_engine_env_patch(config.clone(), config_path.clone(), interactive_fallback.clone())?
+                tui_engine_env_patch(config.clone(), config_path, interactive_fallback.clone())?
             } catch {
                 std.Malformed { .. } => std.sys.EnvPatch.new(),
             }
@@ -6962,10 +6962,10 @@ pub fn run_agent_tui(
         }
         let _ = command_sink.try_send(rainbowblood.EngineCommand.SessionStart {
             config_path: task_path.clone(),
-            prompt: task_prompt.clone(),
+            prompt: task_prompt,
             model_override: .None,
             provider_override: .None,
-            overrides: launch_overrides.clone(),
+            overrides: launch_overrides,
         })
         // Seed the model picker's implicit local engines once, exactly as
         // the producer did at boot.
@@ -10412,28 +10412,28 @@ test "OMP-style palette colors model output roles distinctly" {
         let th = tui.Theme.from(ui.tokens.Theme.Dark, std.sys.ColorDepth.Truecolor)
         let pal = output_palette(th.mode)
         // Each markdown role resolves to its own hue, not one shared ink.
-        let heading1 = markdown_span_style(tui.Style.plain(), MdSpan { start: 0u64, end: 1u64, kind: .Heading, depth: 1u8 }, th, pal)
-        let heading2 = markdown_span_style(tui.Style.plain(), MdSpan { start: 0u64, end: 1u64, kind: .Heading, depth: 2u8 }, th, pal)
-        let heading3 = markdown_span_style(tui.Style.plain(), MdSpan { start: 0u64, end: 1u64, kind: .Heading, depth: 3u8 }, th, pal)
+        let heading1 = markdown_span_style(tui.Style {}, MdSpan { start: 0u64, end: 1u64, kind: .Heading, depth: 1u8 }, th, pal)
+        let heading2 = markdown_span_style(tui.Style {}, MdSpan { start: 0u64, end: 1u64, kind: .Heading, depth: 2u8 }, th, pal)
+        let heading3 = markdown_span_style(tui.Style {}, MdSpan { start: 0u64, end: 1u64, kind: .Heading, depth: 3u8 }, th, pal)
         assert heading1.foreground != heading2.foreground
         assert heading2.foreground != heading3.foreground
         assert heading1.foreground == role_color(pal, OutputRole.Heading1)
         assert heading2.foreground == role_color(pal, OutputRole.Heading2)
         assert heading3.foreground == role_color(pal, OutputRole.Heading3)
-        let strong = markdown_span_style(tui.Style.plain(), MdSpan { start: 0u64, end: 1u64, kind: .Bold }, th, pal)
-        let inline = markdown_span_style(tui.Style.plain(), MdSpan { start: 0u64, end: 1u64, kind: .InlineCode }, th, pal)
-        let keyword = markdown_span_style(tui.Style.plain(), MdSpan { start: 0u64, end: 1u64, kind: .CodeKeyword }, th, pal)
-        let string = markdown_span_style(tui.Style.plain(), MdSpan { start: 0u64, end: 1u64, kind: .CodeString }, th, pal)
-        let number = markdown_span_style(tui.Style.plain(), MdSpan { start: 0u64, end: 1u64, kind: .CodeNumber }, th, pal)
-        let function = markdown_span_style(tui.Style.plain(), MdSpan { start: 0u64, end: 1u64, kind: .CodeFunction }, th, pal)
-        let ty = markdown_span_style(tui.Style.plain(), MdSpan { start: 0u64, end: 1u64, kind: .CodeType }, th, pal)
-        let comment = markdown_span_style(tui.Style.plain(), MdSpan { start: 0u64, end: 1u64, kind: .CodeComment }, th, pal)
-        let added = markdown_span_style(tui.Style.plain(), MdSpan { start: 0u64, end: 1u64, kind: .DiffAdded }, th, pal)
-        let removed = markdown_span_style(tui.Style.plain(), MdSpan { start: 0u64, end: 1u64, kind: .DiffDeleted }, th, pal)
-        let bullet = markdown_span_style(tui.Style.plain(), MdSpan { start: 0u64, end: 1u64, kind: .Bullet }, th, pal)
-        let link = markdown_span_style(tui.Style.plain(), MdSpan { start: 0u64, end: 1u64, kind: .Link }, th, pal)
-        let quote = markdown_span_style(tui.Style.plain(), MdSpan { start: 0u64, end: 1u64, kind: .Quote }, th, pal)
-        let emphasis = markdown_span_style(tui.Style.plain(), MdSpan { start: 0u64, end: 1u64, kind: .Italic }, th, pal)
+        let strong = markdown_span_style(tui.Style {}, MdSpan { start: 0u64, end: 1u64, kind: .Bold }, th, pal)
+        let inline = markdown_span_style(tui.Style {}, MdSpan { start: 0u64, end: 1u64, kind: .InlineCode }, th, pal)
+        let keyword = markdown_span_style(tui.Style {}, MdSpan { start: 0u64, end: 1u64, kind: .CodeKeyword }, th, pal)
+        let string = markdown_span_style(tui.Style {}, MdSpan { start: 0u64, end: 1u64, kind: .CodeString }, th, pal)
+        let number = markdown_span_style(tui.Style {}, MdSpan { start: 0u64, end: 1u64, kind: .CodeNumber }, th, pal)
+        let function = markdown_span_style(tui.Style {}, MdSpan { start: 0u64, end: 1u64, kind: .CodeFunction }, th, pal)
+        let ty = markdown_span_style(tui.Style {}, MdSpan { start: 0u64, end: 1u64, kind: .CodeType }, th, pal)
+        let comment = markdown_span_style(tui.Style {}, MdSpan { start: 0u64, end: 1u64, kind: .CodeComment }, th, pal)
+        let added = markdown_span_style(tui.Style {}, MdSpan { start: 0u64, end: 1u64, kind: .DiffAdded }, th, pal)
+        let removed = markdown_span_style(tui.Style {}, MdSpan { start: 0u64, end: 1u64, kind: .DiffDeleted }, th, pal)
+        let bullet = markdown_span_style(tui.Style {}, MdSpan { start: 0u64, end: 1u64, kind: .Bullet }, th, pal)
+        let link = markdown_span_style(tui.Style {}, MdSpan { start: 0u64, end: 1u64, kind: .Link }, th, pal)
+        let quote = markdown_span_style(tui.Style {}, MdSpan { start: 0u64, end: 1u64, kind: .Quote }, th, pal)
+        let emphasis = markdown_span_style(tui.Style {}, MdSpan { start: 0u64, end: 1u64, kind: .Italic }, th, pal)
         // Within a family every role is distinct (OMP reuses slots across
         // families, so e.g. a heading may share a hue with a link).
         let syntax = [keyword.foreground, string.foreground, number.foreground, function.foreground, ty.foreground, comment.foreground]
@@ -10454,7 +10454,7 @@ test "OMP-style palette colors model output roles distinctly" {
         assert bullet.foreground != link.foreground
         assert collection_distinct([added.foreground, removed.foreground, quote.foreground, bullet.foreground, inline.foreground, strong.foreground, emphasis.foreground])
         // Code rows sit on the sunken surface, diffs on the body ground.
-        let code_row = markdown_span_style(tui.Style.plain(), MdSpan { start: 0u64, end: 1u64, kind: .CodeBlock }, th, pal)
+        let code_row = markdown_span_style(tui.Style {}, MdSpan { start: 0u64, end: 1u64, kind: .CodeBlock }, th, pal)
         assert code_row.background == th.sunken
         assert added.background != th.sunken
     }

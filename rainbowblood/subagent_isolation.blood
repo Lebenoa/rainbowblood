@@ -305,6 +305,7 @@ test "isolation captures and applies a real git worktree patch" {
         let _ = isolation_expect(isolation_git(root, ["init"]))?
         let _ = isolation_expect(isolation_git(root, ["config", "user.email", "rainbowblood@example.invalid"]))?
         let _ = isolation_expect(isolation_git(root, ["config", "user.name", "Bloodpi Test"]))?
+        let _ = isolation_expect(isolation_git(root, ["config", "commit.gpgsign", "false"]))?
         std.sys.Fs.write_atomic(std.path.join(root, "tracked.txt"), std.bytes.of_str("base\n"))?
         let _ = isolation_expect(isolation_git(root, ["add", "."]))?
         let _ = isolation_expect(isolation_git(root, ["commit", "-m", "base"]))?
@@ -336,6 +337,7 @@ test "branch isolation creates a branch worktree and commits child work" {
         let _ = isolation_expect(isolation_git(root, ["init"]))?
         let _ = isolation_expect(isolation_git(root, ["config", "user.email", "rainbowblood@example.invalid"]))?
         let _ = isolation_expect(isolation_git(root, ["config", "user.name", "Bloodpi Test"]))?
+        let _ = isolation_expect(isolation_git(root, ["config", "commit.gpgsign", "false"]))?
         std.sys.Fs.write_atomic(std.path.join(root, "tracked.txt"), std.bytes.of_str("base\n"))?
         let _ = isolation_expect(isolation_git(root, ["add", "."]))?
         let _ = isolation_expect(isolation_git(root, ["commit", "-m", "base"]))?
@@ -364,6 +366,7 @@ test "branch isolation merges child work into the lead branch" {
         let _ = isolation_expect(isolation_git(root, ["init"]))?
         let _ = isolation_expect(isolation_git(root, ["config", "user.email", "rainbowblood@example.invalid"]))?
         let _ = isolation_expect(isolation_git(root, ["config", "user.name", "Bloodpi Test"]))?
+        let _ = isolation_expect(isolation_git(root, ["config", "commit.gpgsign", "false"]))?
         std.sys.Fs.write_atomic(std.path.join(root, "tracked.txt"), std.bytes.of_str("base\n"))?
         let _ = isolation_expect(isolation_git(root, ["add", "."]))?
         let _ = isolation_expect(isolation_git(root, ["commit", "-m", "base"]))?
